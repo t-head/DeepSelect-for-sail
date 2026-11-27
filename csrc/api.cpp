@@ -172,10 +172,6 @@ void topk(
 
     TORCH_CHECK(output_index_t == at::kInt || output_index_t == at::kLong,
                 "output_idx dtype must be torch.int32 or torch.int64");
-    if (is_fp32) {
-        TORCH_CHECK(properties.major == 8 && properties.minor == 9,
-                    "FP32 TopK requires a Zhenwu M890 device (capability 8.9)");
-    }
     if (batch_size == 0) return;
     if (is_fp32) {
         if (output_index_t == at::kInt) {
