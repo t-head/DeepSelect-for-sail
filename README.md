@@ -1,6 +1,6 @@
 # DeepSelect for SAIL
 
-DeepSelect provides BF16 and FP32 TopK on the 890P. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
+DeepSelect provides BF16 and FP32 TopK on the ZW810E (PPU1.0) and 890P (PPU1.5). The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
 
 ## Get the source
 
@@ -15,7 +15,7 @@ Build from a Git checkout with the ACTLIZE submodule initialized.
 
 ## Build and install
 
-Build and install locally in an environment with the 890P SDK and PPU PyTorch installed. The example below uses Python 3.12 and PyTorch 2.13.
+Build and install locally in an environment with the ZW810E/890P SDK and PPU PyTorch installed. The example below uses Python 3.12 and PyTorch 2.13; if unset, `DEEP_SELECT_PPU_ARCH` defaults to `auto`.
 
 ```bash
 export PPU_SDK=/usr/local/PPU_SDK
@@ -23,6 +23,16 @@ source "$PPU_SDK/envsetup.sh"
 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
 python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
 ```
+
+Setting the target explicitly skips hardware detection, which is useful for cardless CI or cross builds. For example, to build `ppu_10` for the ZW810E:
+
+```bash
+DEEP_SELECT_PPU_ARCH=ppu_10 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist/ppu_10
+```
+
+`DEEP_SELECT_PPU_ARCH` accepts `auto`, `ppu_10`, and `ppu_15`. An explicit `ppu_10` or `ppu_15` takes precedence and skips native detection; invalid values fail immediately. Build the two targets separately, since an install package never contains device images for both generations. Keep `ppu_10` build output in a separate directory from `ppu_15` and install the wheel for the matching target.
+
+`auto` runs `hgcc -arch=native --dryrun -x hg /dev/null -o /dev/null` once from the same SDK and reads only the `__HGGC_ARCH__` architecture number from the output: `100` maps to `ppu_10` and `150` maps to `ppu_15`. Detection does not identify card models or enumerate visible devices; the actual compile is invoked with an explicit `ppu_10` or `ppu_15`.
 
 The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds use separate compiler options for the register and histogram implementations in `general_topk.cu`. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 
