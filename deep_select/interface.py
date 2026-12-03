@@ -1,33 +1,14 @@
 import functools
-import importlib
-import os
+from typing import Optional, Tuple
 
 import torch
 
-from typing import Optional, Tuple
-
-# Platform probe
-_IS_ASCEND = os.path.exists("/dev/davinci_manager")
-
-def _import_backend():
-    name = "deep_select_npu" if _IS_ASCEND else "deep_select_cuda"
-    try:
-        return importlib.import_module(f".{name}", __package__)
-    except ImportError as e:
-        target = "ASCEND" if _IS_ASCEND else "CUDA"
-        raise ImportError(
-            f"DeepSelect: failed to load the backend `{__package__}.{name}`. "
-            f"Build it with DEEP_SELECT_BUILD_TARGET_PLATFORM={target}."
-        ) from e
-
-_backend = _import_backend()
+from . import deep_select_ppu as _backend
 
 
 @functools.lru_cache(maxsize=1)
 def get_stride_requirement() -> Tuple[int, int]:
-    """
-    Returns the stride requirement for input / output tensors, in bytes
-    """
+    """Return the input and output row stride alignments in bytes."""
     return _backend.get_alignment_requirement()
 
 
@@ -47,54 +28,46 @@ def topk(
     return_value: bool = True,
     abort_when_nan_found: bool = True,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
-    """
-    Arguments:
-        input: (b, vocab_size), dtype=torch.bfloat16/torch.float. stride(0) must be a multiple of `deep_select.get_stride_requirement()[0]` bytes, and stride(1) must be 1.
-        topk: int. Select topk elements for each row.
-        sorted: bool. Whether to return sorted **output_val**, in descending order. Only supported for float32 input, on both platforms. Cannot be combined with `sorted_index`.
-        begin(optional): (b,), dtype=int32. CURRENTLY NOT SUPPORTED. The left(inclusive) range for input row, default is 0.
-        end(optional): (b,), dtype=int32. The right(exclusive) range for input row, default is vocab_size. The stride of this tensor must be 1.
-                       Note when end[i] <= topk, valid elements will be gathered at the beginning of values and indices returned. The rest of `values` will be filled with `value_oob_fill_value`, while the rest of `indices` will be filled with `idx_oob_fill_value` (won't be plused by `output_idx_offset`).
-                       `end` <= `vocab_size` must be held
-        indices_type: torch.dtype. The output indices dtype, only support torch.int32 and torch.int64.
-                       On Ascend, bfloat16 input only supports torch.int32 while float32 input
-                       supports both.
-        sorted_index: bool. Whether to return sorted **output_idx**.
-        hint(optional): CURRENTLY NOT SUPPORTED
-        output_idx(optional): (b, topk), dtype=indices_type. A contiguous tensor to store output.
-        output_idx_offset(optional): (b,), dtype=int32. If provided, all output_idx (`idx_oob_fill_value` not included) will += output_idx_offset.
-        idx_oob_fill_value: int. See comments above when end[i]-begin[i]<topk.
-        return_value: bool. If False, only return indices without values to accelerate the kernel. The return value is still a Tuple, but the first element will be None.
-        abort_when_nan_found: bool. When a NaN is found, if True, aborts the whole kernel; if False, writes 0x3F3F3F3F into the output. The NaN check itself is always enabled.
-                The exact fallback differs by backend: on CUDA only `output_idx[batch_idx][0]` is set, and rows whose length <= topk skip the check entirely;
-                on Ascend the whole `output_idx[batch_idx]` row is filled with 0x3F3F3F3F, and short rows are checked as well.
+    """Select up to `topk` scores from each row of a BF16 or FP32 matrix.
 
-    Return:
-        output_val: (b, topk), dtype=input.dtype.
-        output_idx: (b, topk), dtype=indices_type.
-                    The output tensors may not be contiguous, when topk * sizeof(input.dtype or indices_dtype) is not a multiple of 32 Bytes
-    """
+    BF16 tensors need 16-byte aligned base addresses. FP32 tensors may use
+    element-aligned addresses. Both require contiguous last dimensions and
+    row strides aligned as returned by `get_stride_requirement()`. FP32
+    index-only, unsorted INT32 K512 calls with explicit `end` and widths
+    513–131072 also accept unaligned input row strides when rows and the
+    input, metadata and output buffers are disjoint. `end` is a contiguous int32 vector of valid
+    row lengths in [0, input.size(1)], defaulting to the full width.
 
-    N = input.shape[0]
+    Returns (values, indices) of shape [batch, topk]. Indices use int32 or
+    int64 and can be written into the supplied `output_idx`. Equal scores
+    may return any valid tied index. `sorted_index` sorts the chosen indices,
+    and `output_idx_offset` adds a contiguous int32 per-row offset to valid
+    indices. Short rows place valid entries first and use the configured
+    fill values for padding. With `return_value=False`, values is None.
+
+    `sorted=True` is supported for FP32 when returning values and cannot be
+    combined with `sorted_index=True`. BF16 requires `sorted=False`.
+    `begin` and `hint` must be None. A valid NaN aborts the kernel if
+    `abort_when_nan_found` is True, or writes 0x3F3F3F3F to the first output
+    index otherwise. BF16 skips this check on rows with at most `topk`
+    elements; FP32 also checks these short rows. FP16 is not supported.
+    """
+    if begin is not None or hint is not None:
+        raise ValueError("begin and hint must be None")
+    if output_idx is not None and output_idx.dtype != indices_type:
+        raise TypeError("output_idx.dtype must match indices_type")
+    batch_size = input.shape[0]
 
     def get_empty_and_aligned_tensor(dim0: int, dim1: int, device: torch.device, dtype: torch.dtype):
-        """
-        Return a tensor with shape (dim0, dim1), and stride (X, 1), where X is a multiple of 32B
-        """
         output_stride_requirement_bytes = get_stride_requirement()[1]
         output_stride_requirement = output_stride_requirement_bytes // dtype.itemsize
         assert output_stride_requirement > 0
-        dim1_rounded = (dim1+output_stride_requirement-1) // output_stride_requirement * output_stride_requirement
+        dim1_rounded = (dim1 + output_stride_requirement - 1) // output_stride_requirement * output_stride_requirement
         return torch.empty((dim0, dim1_rounded), device=device, dtype=dtype)[:, :dim1]
-    
-    output_val = get_empty_and_aligned_tensor(N, topk, device=input.device, dtype=input.dtype) if return_value else None
-    if output_idx is None:
-        output_idx = get_empty_and_aligned_tensor(N, topk, device=input.device, dtype=indices_type)
-    else:
-        assert output_idx.dtype == indices_type
 
-    assert begin is None, "`begin` is not supported now"
-    assert hint is None, "`hint` is not supported now"
+    output_val = get_empty_and_aligned_tensor(batch_size, topk, device=input.device, dtype=input.dtype) if return_value else None
+    if output_idx is None:
+        output_idx = get_empty_and_aligned_tensor(batch_size, topk, device=input.device, dtype=indices_type)
     backend_args = (
         input,
         topk,
@@ -109,3 +82,31 @@ def topk(
     )
     _backend.topk(*backend_args)
     return output_val, output_idx
+
+
+def topk_page_transform(
+    input: torch.Tensor,
+    topk: int,
+    *,
+    page_table: torch.Tensor,
+    page_size: int,
+    end: Optional[torch.Tensor] = None,
+    sorted_index: bool = False,
+    output_idx: Optional[torch.Tensor] = None,
+    idx_oob_fill_value: int = -1,
+    abort_when_nan_found: bool = False,
+) -> torch.Tensor:
+    """Select BF16 scores and write physical int32 KV slots in a single kernel.
+
+    Each valid length in ``end`` is clamped to [0, width]. ``sorted_index``
+    sorts by logical position before mapping. Slots beyond a row's end use the fill.
+    ``output_idx`` must be disjoint from the scores, page table, and lengths.
+    Rows with more than ``topk`` valid scores are checked for NaN. A NaN
+    aborts the kernel when ``abort_when_nan_found`` is True. Otherwise every
+    output in that row is the physical slot for logical position 0.
+    """
+    if output_idx is None:
+        output_idx = torch.empty((input.size(0), topk), dtype=torch.int32, device=input.device)
+    _backend.topk_page_transform(input, topk, page_table, page_size, end, sorted_index,
+                                 output_idx, idx_oob_fill_value, abort_when_nan_found)
+    return output_idx

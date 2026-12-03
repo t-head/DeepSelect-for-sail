@@ -1,81 +1,30 @@
-# DeepSelect
+# DeepSelect for SAIL
 
-DeepSelect is a high performance implementation of the TopK kernel used in DeepSeek Sparse Attention (DSA) (which is used in DeepSeek V3.2, DeepSeek V4, and DeepSeek V4.1 models) and the sampler. It supports NVIDIA CUDA and Huawei Ascend platforms, and achieves 2 ~ 20x speedup compared to vanilla `torch.topk`.
+DeepSelect provides BF16 and FP32 TopK on the 890P. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
 
-DeepSelect 是为 DeepSeek 稀疏注意力（DeepSeek Sparse Attention, DSA）和采样器（Sampler）定制的高性能 TopK 算子，支持 NVIDIA CUDA 平台与华为昇腾（Ascend）平台。与原生 `torch.topk` 相比，它可实现 2～20 倍的加速。
-
-## News
-
-- 2026.11.26: We've released DeepSelect v1.1.0: Add `float32` TopK on Huawei Ascend NPU
-- 2026.09.30: We've released TopK kernels for Huawei Ascend NPU
-- 2026.09.10: We've released a brief analysis of the algorithm and its implementation: [English](docs/DeepSelect-deep-dive.md) | [中文](docs/DeepSelect-deep-dive.zh.md)
-- 2026.09.10: We've released DeepSelect v1.0.0
-
-## Supported Cases
-
-TopK workloads vary widely, and the fastest algorithm & implementation highly depends on the input dtype, `batch_size`, `vocab_size`, and `topk`. This repository only focuses on the following cases:
-
-### Lightning Indexer Scenario
-
-This scenario covers:
-- Input dtype: `torch.bfloat16`
-- `batch_size`: $1 \sim +\infty$ (both large and small batch sizes are optimized)
-- `vocab_size`: $1 \sim +\infty$ (both large and small vocabularies are optimized)
-- `topk`: small (must be $\le 4096$; larger values are not supported), mainly optimized for `topk=512` (i.e., DeepSeek V4's `topk`)
-
-Recommendations:
-- Disable `sorted_index` unless the output has to be ordered by index; enabling it costs performance.
-- Set `return_value=False` when the values are not needed. This skips the value output and is faster.
-
-### Sampling Scenario
-
-This scenario covers:
-- Input dtype: `torch.float32`
-- `batch_size`: $1 \sim +\infty$
-- `vocab_size`: around 128K
-- `topk`: small (must be $\le 4096$; larger values are not supported). Very small values of `topk` (16, 32 or 64), as used when dumping topk logits, have their own optimized tier.
-
-On Ascend, `torch.bfloat16` input supports `torch.int32` indices and no sorting by value; `torch.float32` input additionally supports `torch.int64` indices and `sorted=True`.
-
-## Performance
-
-Measured with the benchmark in [`tests/test.py`](tests/test.py)
-(`python3 tests/test.py --perf-only`), which reports the ratio against `torch.topk`
-on the same input. The metric is effective memory bandwidth: TopK does no
-floating-point math, so a FLOP rate would not be meaningful here.
-
-### Lightning Indexer Scenario (CUDA)
-
-bfloat16, `topk = 512`, one subplot per batch size.
-
-![DeepSelect vs torch.topk, bfloat16 Lightning Indexer, CUDA](assets/perf_bf16_cuda.png)
-
-### Lightning Indexer Scenario (Ascend)
-
-bfloat16, `topk = 512`, one subplot per batch size.
-
-![DeepSelect vs torch.topk, bfloat16 Lightning Indexer, Ascend](assets/perf_bf16_ascend.png)
-
-### Sampling Scenario (CUDA)
-
-float32, `vocab_size = 129280`, `topk = 512`.
-
-![DeepSelect vs torch.topk, float32 Sampling, CUDA](assets/perf_fp32_cuda.png)
-
-### Sampling Scenario (Ascend)
-
-float32, `vocab_size = 129280`, `topk = 512`.
-
-![DeepSelect vs torch.topk, float32 Sampling, Ascend](assets/perf_fp32_ascend.png)
-
-## Installation
+## Get the source
 
 ```bash
-git clone https://github.com/deepseek-ai/DeepSelect.git
-cd DeepSelect
-git submodule update --init --recursive
-pip install -v .
+git clone --recurse-submodules https://github.com/t-head/DeepSelect-for-sail
+cd DeepSelect-for-sail
 ```
+
+For an existing checkout, run `git submodule update --init --recursive` to initialize the ACTLIZE submodule at `csrc/3rdparty/actlize`. Run the same command after switching revisions to sync the submodule.
+
+Build from a Git checkout with the ACTLIZE submodule initialized.
+
+## Build and install
+
+Build and install locally in an environment with the 890P SDK and PPU PyTorch installed. The example below uses Python 3.12 and PyTorch 2.13.
+
+```bash
+export PPU_SDK=/usr/local/PPU_SDK
+source "$PPU_SDK/envsetup.sh"
+MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
+python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
+```
+
+The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds use separate compiler options for the register and histogram implementations in `general_topk.cu`. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 
 ## Usage
 
@@ -83,56 +32,56 @@ pip install -v .
 import torch
 import deep_select
 
-# input: (batch_size, vocab_size), torch.bfloat16 or torch.float32.
-# Its row stride must be a multiple of `deep_select.get_stride_requirement()[0]` bytes, and its last dimension must be contiguous.
-batch_size, vocab_size, topk = 4, 204800, 1024
-
-x = torch.randn(batch_size, vocab_size, dtype=torch.bfloat16, device="cuda")
-
-values, indices = deep_select.topk(
-    x,
-    topk,
-    sorted=False,              # sort the result by values in descending order (only supported for float32 input)
-    sorted_index=True,         # return each row's indices in ascending order
-    indices_type=torch.int32,  # torch.int32 or torch.int64 (Ascend: int32 only for bfloat16 input)
-    return_value=True,         # False skips the value output (~10% faster)
-)
-# values:  (batch_size, topk) of x.dtype
-# indices: (batch_size, topk) of indices_type
+scores = torch.randn((256, 16384), device=torch.accelerator.current_accelerator(),
+                     dtype=torch.bfloat16)
+_, indices = deep_select.topk(scores, 512, indices_type=torch.int32, return_value=False)
 ```
 
-The row stride of the input tensor (`x`) must be aligned to `deep_select.get_stride_requirement()[0]` bytes. For unaligned inputs, padding is necessary.
+Pass a two-dimensional BF16 or FP32 score tensor with a contiguous last dimension and a row stride aligned to `deep_select.get_stride_requirement()[0]` bytes. Certain FP32 calls with `k=512` also support unaligned row strides. The call returns TopK positions for each row. Valid values of `k` range from 1 to 4096. Use the optional `end` argument to specify the valid length of each row. See the [Python API](deep_select/interface.py) for all parameters.
 
-Both outputs are allocated by the call, and their strides are aligned to `deep_select.get_stride_requirement()[1]` bytes (so they may be non-contiguous). Pass `output_idx=` to write indices into a buffer you own, and that buffer must satisfy the same stride requirement.
-
-For the full signature, see [`deep_select/interface.py`](deep_select/interface.py).
-
-### Variable-length rows
-
-`end` sets a per-row upper bound (exclusive). Rows shorter than `topk` are padded with
-`value_oob_fill_value` / `idx_oob_fill_value`:
+For BF16 paged decode, `topk_page_transform()` maps the selected positions directly to physical KV slots.
 
 ```python
-batch_size, vocab_size = 2, 129280   # 129280 is a multiple of 256, so float32 is fine
-x = torch.randn(batch_size, vocab_size, dtype=torch.float32, device="cuda")
-
-end = torch.tensor([129280, 100000], dtype=torch.int32, device="cuda")  # (batch_size,)
-values, indices = deep_select.topk(x, 1000, end=end, sorted=True,
-                                   indices_type=torch.int64)
+page_size = 128
+num_pages = (scores.size(1) + page_size - 1) // page_size
+pages = torch.arange(num_pages, dtype=torch.int32, device=scores.device)
+pages = pages.expand(scores.size(0), -1)
+slots = deep_select.topk_page_transform(scores, 512, page_table=pages, page_size=page_size)
 ```
 
-### NaN handling
+`pages` is an `int32` matrix of shape `[num_rows, num_pages]` on the same device as `scores`. Its last dimension must be contiguous and the page table must cover the full width of `scores`. `page_size` must be a power of two.
+The optional `end` argument is a contiguous `int32` vector of per-row valid lengths. The kernel clamps each length to the range from zero to the score matrix width. `output_idx` is an optional `int32` output tensor.
+With `sorted_index=True`, the function sorts logical indices before mapping them to physical slots, which may appear in a different order. Short rows are padded with `-1` by default.
 
-NaN checking is always on. With the default `abort_when_nan_found=True` the kernel invokes `trap()` and aborts. For the CUDA implementation, rows whose length is `<= topk` are never NaN-checked.
+## Development
 
-## Citation
+See the [contribution guide](CONTRIBUTING.md) for reporting issues, building development versions, and opening pull requests.
 
-```text
-@misc{deepselect2026,
-    title={DeepSelect: High-Performance TopK Kernels for DeepSeek Sparse Attention and Sampling},
-    author={Yi Qian and Shengyu Liu and Yichen Li},
-    year={2026},
-    publisher = {GitHub},
-    howpublished = {\url{https://github.com/deepseek-ai/DeepSelect}},
-}
+BF16 TopK dispatch is implemented in [topk_select.cuh](csrc/ppu_kernels/v3/topk_select.cuh). [topk_short.cuh](csrc/ppu_kernels/v3/topk_short.cuh) handles short rows. [topk_sampled_long.cuh](csrc/ppu_kernels/v3/topk_sampled_long.cuh) implements sample-based selection and multi-CTA execution for long rows. The PyTorch bindings are in `csrc/api.cpp`, and the dispatch configurations are defined in `csrc/ppu_kernels/v3/topk_select.h`.
+
+FP32 dispatch is implemented in [topk_select.h](csrc/ppu_kernels/v3_fp32/topk_select.h). Calls with `k=2048` that return only unsorted indices use the [PPU implementation of SGLang's exact selection algorithm](csrc/ppu_kernels/v3_fp32/general_topk.cu). This path supports `int32` and `int64` indices, per-row valid lengths, output offsets, and padding for short rows. Sampling estimates the filter threshold. Insufficient candidates, overflow, or special values trigger full exact selection. Each call allocates its own workspace and performs device initialization and multi-CTA merging, which supports graph replay with dynamic inputs.
+
+Other FP32 calls use [register-resident selection](csrc/ppu_kernels/v3_fp32/general_topk.cu) in a single kernel when the input has at most 16,384 columns and at least twice as many rows as device compute units, and the call returns only unsorted indices. This path supports per-row valid lengths. Inputs outside these conditions use the existing backend.
+
+Explicit BF16 template instantiations are in `csrc/ppu_kernels/v3/instantiations/`. Run `python3 scripts/generate_instantiations.py` from the repository root to regenerate both BF16 and FP32 files. The FP32 files are in `csrc/ppu_kernels/v3_fp32/instantiations/`. File names follow the upstream convention for index type, ordering, returned values, and kernel configuration. The 30 FP32 files cover two index types, five output modes, and three capacity tiers so the specializations can be compiled separately.
+
+After installing the wheel, run the tests and benchmarks below.
+
+```bash
+python tests/test_paged.py                # BF16 fused page-table mapping
+python tests/test_ppu.py                  # BF16 correctness cases
+python tests/test_ppu.py --dtype fp32     # FP32 correctness and value ordering
+python tests/test.py --perf-only --shape 256 16384 512
+python tests/test.py --dtype fp32 --perf-only    # Upstream sampler workload with N=129280, K=512, sorted values, and int64 indices
 ```
+
+The benchmarks use a profiler to measure device kernel time. An FP32 call can launch multiple kernels. Timing spans the start of the first kernel to the end of the last kernel in each call.
+
+## License
+
+DeepSelect retains the upstream [MIT license](LICENSE). The FP32 histogram path adapted from SGLang is covered by [Apache-2.0](third_party/sglang/LICENSE-SGLang). ACTLIZE includes its own [license](csrc/3rdparty/actlize/LICENSE.txt).
+
+## Acknowledgments
+
+This project is based on [DeepSeek DeepSelect](https://github.com/deepseek-ai/DeepSelect).
+The FP32 histogram TopK is adapted from [SGLang](https://github.com/sgl-project/sglang/blob/b2fc1268302b0083b59e377d1491864567e897c6/python/sglang/kernels/jit/include/sgl_kernel/deepseek_v4/topk_impl.cuh).

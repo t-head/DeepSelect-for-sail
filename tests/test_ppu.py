@@ -1,0 +1,319 @@
+import argparse
+from dataclasses import dataclass
+import sys
+import traceback
+
+import torch
+
+import deep_select
+from lib import TestParam, Testcase, call_topk, check_result, generate_testcase
+
+
+@dataclass
+class Case:
+    name: str
+    param: TestParam
+    kind: str = "generated"
+    quick: bool = False
+
+
+def build_cases(quick=False, dtype=torch.bfloat16):
+    cases = []
+
+    def add(label, batch, width, k, variant=0, distribution="normal",
+            end=False, offset=False, kind="generated", quick=False,
+            sorted_value=False):
+        p = TestParam(
+            batch_size=batch,
+            vocab_size=width,
+            topk=k,
+            sorted_index=bool(variant & 1),
+            return_value=bool(variant & 4),
+            dtype=dtype,
+            out_idx_dtype=torch.int64 if variant & 2 else torch.int32,
+            enable_end_position=end,
+            enable_output_idx_offset=offset,
+            distribution=distribution,
+            idx_oob_fill_value=-2000003,
+            value_oob_fill_value=-17.0,
+            seed=890000 + len(cases),
+            sorted_value=sorted_value,
+        )
+        name = (
+            f"{label}/b{batch}/n{width}/k{k}"
+            f"/i{p.out_idx_dtype.itemsize * 8}"
+            f"/si{int(p.sorted_index)}/rv{int(p.return_value)}"
+            f"/end{int(end)}/off{int(offset)}"
+        ) + ("/sv1" if sorted_value else "")
+        cases.append(Case(name, p, kind, quick))
+        # As upstream, FP32 also covers value-sorted output wherever values are returned without index sorting.
+        if dtype == torch.float32 and p.return_value and not p.sorted_index and not sorted_value:
+            add(label, batch, width, k, variant, distribution, end, offset, kind, quick, sorted_value=True)
+
+    ks = (1, 512, 1024, 1231, 2048, 4096)
+    for ki, k in enumerate(ks):
+        shapes = (
+            ("short-or-equal", max(1, k - 1)),
+            ("k-plus-one", k + 1),
+            ("init-tail", 8193),
+            ("init-limit", 16384),
+            ("main-tail", 16385),
+            ("main-64k", 65536),
+            ("ring-wrap", 65537),
+            ("ring-wrap-long", 131585),
+        )
+        for si, (label, width) in enumerate(shapes):
+            add(label, 3, width, k, variant=(ki + si) % 8,
+                offset=bool((ki + si) & 1),
+                quick=label in ("short-or-equal", "main-tail"))
+
+    for ki, k in enumerate(ks):
+        distributions = ("zeros", "positive-subnormals", "negative-subnormals",
+                         "signed-zeros-infs", "positive-nan", "negative-nan")
+        for di, label in enumerate(distributions):
+            width = 8193 if (ki + di) % 2 == 0 else 16385
+            add(label, 3, width, k, variant=(ki + di) % 8,
+                distribution=label, offset=bool((ki + di) & 1),
+                quick=k == 512)
+
+    add("short-nan", 3, 511, 512, distribution="negative-nan", quick=True)
+
+    for width in (8193, 16385):
+        for variant in range(8):
+            add("output-options", 3, width, 1024, variant=variant,
+                end=variant % 3 == 0, offset=True)
+
+    for batch in (1, 6):
+        for k in (512, 1024):
+            add("small-batch-long-row", batch, 524288, k,
+                variant=7 if batch == 1 else 0, offset=batch == 1)
+
+    for k in (512, 4096):
+        add("maximum-width", 1, (1 << 23) - 1, k, variant=7)
+
+    for k in (512, 1024):
+        for width in (8193, 16385):
+            add("occ2", 257, width, k,
+                variant=7 if width == 8193 else 0, offset=width == 8193)
+
+    for batch, width in ((273, 1025), (274, 2048), (273, 2049), (274, 3071), (274, 3073)):
+        for distribution in ("normal", "signed-zeros-infs", "positive-subnormals", "negative-nan"):
+            add("ragged-short", batch, width, 512, distribution=distribution,
+                end=True, offset=True, quick=distribution == "normal")
+
+    for batch, width, distribution in ((6, 32767, "normal"), (16, 65536, "negative-nan"),
+                                       (17, 65537, "signed-zeros-infs"), (128, 131071, "negative-subnormals")):
+        add("ragged-wide", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for width, distribution in ((65536, "normal"), (19137, "zeros")):
+        add("ragged-persistent", 1025, width, 512, distribution=distribution, end=True, offset=True)
+
+    for ki, k in enumerate(ks):
+        add("explicit-lengths-offsets", 5, 16385, k, variant=4 | (ki % 4),
+            end=True, offset=True, kind="lengths", quick=k == 1231)
+
+    for variant in (5, 7):
+        add("preallocated-reuse-padding", 5, 1025, 512, variant=variant,
+            end=True, offset=True, kind="reuse", quick=True)
+
+    for batch, width, distribution in ((2047, 4097, "normal"), (2048, 4097, "normal"),
+                                       (2049, 8192, "negative-nan"), (1, 65537, "normal"),
+                                       (16, 131072, "signed-zeros-infs")):
+        add("ragged-dispatch-boundary", batch, width, 512, distribution=distribution,
+            end=True, offset=True)
+
+    for batch, width, distribution in ((8191, 4097, "normal"), (8192, 4097, "normal"),
+                                       (8201, 8189, "negative-nan"), (8192, 8192, "signed-zeros-infs")):
+        add("short-persistent", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((2047, 8193, "normal"), (2048, 8193, "normal"),
+                                       (2049, 16384, "negative-nan")):
+        add("short-persistent-wide", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width in ((4095, 16385), (4096, 16385), (4097, 65536)):
+        add("packed-persistent-wide", batch, width, 512, end=True, offset=True)
+
+    for batch, width, distribution in ((64, 2049, "normal"), (65, 4096, "normal"),
+                                       (128, 4097, "negative-nan"), (129, 8192, "normal"),
+                                       (64, 8193, "signed-zeros-infs"), (65, 16384, "normal")):
+        add("ragged-latency", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((4095, 65537, "normal"), (4096, 65537, "positive-subnormals"),
+                                       (4097, 83923, "negative-nan"), (4096, 131072, "signed-zeros-infs"),
+                                       (8192, 65537, "normal")):
+        add("wide-persistent", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((1, 32769, "normal"), (17, 45953, "negative-subnormals"),
+                                       (48, 65536, "negative-nan"), (49, 65536, "signed-zeros-infs")):
+        add("group-sampled", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((1, 16385, "zeros"), (8, 27131, "normal"),
+                                       (17, 32768, "negative-nan"), (32, 32768, "signed-zeros-infs"),
+                                       (33, 32768, "positive-subnormals")):
+        add("wide-exact", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((16, 131073, "normal"), (17, 131073, "negative-nan"),
+                                       (32, 191433, "negative-subnormals"), (64, 262144, "signed-zeros-infs"),
+                                       (128, 262144, "normal")):
+        add("wide-decode", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((2, 24576, "positive-subnormals"), (32, 24577, "normal"),
+                                       (129, 131073, "negative-nan")):
+        add("wide-capacity", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((17, 65537, "negative-nan"), (48, 65537, "normal"),
+                                       (49, 32769, "negative-subnormals"), (64, 40963, "zeros"),
+                                       (128, 131072, "signed-zeros-infs"), (129, 131072, "normal")):
+        add("group-sampled-wide", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((3, 6145, "signed-zeros-infs"), (32, 7168, "negative-nan"),
+                                       (1, 8193, "positive-subnormals"), (33, 10240, "normal"),
+                                       (63, 10241, "negative-subnormals"), (64, 12288, "signed-zeros-infs")):
+        add("fitted-vector", batch, width, 512, distribution=distribution, end=True, offset=True)
+    for batch, width, distribution in ((129, 4097, "normal"), (257, 8192, "negative-nan"),
+                                       (1024, 8192, "signed-zeros-infs"), (257, 8193, "negative-subnormals"),
+                                       (511, 16384, "normal"), (513, 16385, "zeros"),
+                                       (769, 32768, "positive-subnormals"), (1023, 32768, "negative-nan")):
+        add("ragged-capacity-fit", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    for batch, width, distribution in ((5, 2049, "normal"), (128, 3072, "signed-zeros-infs"),
+                                       (2, 4097, "negative-nan"), (32, 6144, "positive-subnormals"),
+                                       (65, 8193, "negative-nan"), (128, 12288, "normal"),
+                                       (257, 10241, "normal"), (512, 12288, "positive-subnormals")):
+        add("ragged-fit-geometry", batch, width, 512, distribution=distribution, end=True, offset=True)
+
+    return [case for case in cases if case.quick] if quick else cases
+
+
+def length_case(p):
+    return Testcase(
+        input=generate_testcase(p).input,
+        end=torch.tensor([0, p.topk - 1, p.topk, p.topk + 1, p.vocab_size],
+                         dtype=torch.int32),
+        output_idx_offset=torch.tensor([-1048576, -12345, 0, 12345, 1048576],
+                                       dtype=torch.int32),
+    )
+
+
+def check_preallocated_reuse(p):
+    t = length_case(p)
+    increasing = (torch.arange(p.vocab_size, dtype=torch.int32) + 0x3F00)
+    increasing = increasing.to(torch.int16).view(torch.bfloat16)
+    t.input.copy_(increasing.unsqueeze(0))
+    check_result(p, t, call_topk(p, t))
+
+    output_idx = torch.full((p.batch_size, p.topk), -777, dtype=p.out_idx_dtype)
+    columns = torch.arange(p.topk, dtype=torch.int64).unsqueeze(0)
+    for reverse, return_value in ((False, True), (True, False)):
+        if reverse:
+            t.input.copy_(increasing.flip(0).unsqueeze(0))
+            t.end = t.end.flip(0)
+            t.output_idx_offset = -t.output_idx_offset
+
+        values, indices = deep_select.topk(
+            t.input, p.topk, sorted=False, end=t.end,
+            indices_type=p.out_idx_dtype, sorted_index=True,
+            output_idx=output_idx, output_idx_offset=t.output_idx_offset,
+            idx_oob_fill_value=p.idx_oob_fill_value,
+            value_oob_fill_value=p.value_oob_fill_value,
+            return_value=return_value, abort_when_nan_found=False,
+        )
+        if indices.data_ptr() != output_idx.data_ptr():
+            raise AssertionError("preallocated output_idx storage was not reused")
+        if indices.dtype != p.out_idx_dtype:
+            raise AssertionError("preallocated output_idx dtype mismatch")
+
+        valid = columns < t.end.clamp(max=p.topk).unsqueeze(1)
+        starts = torch.zeros_like(t.end) if reverse else (t.end - p.topk).clamp(min=0)
+        source_indices = columns + starts.unsqueeze(1)
+        expected_indices = torch.where(
+            valid, source_indices + t.output_idx_offset.unsqueeze(1),
+            p.idx_oob_fill_value,
+        ).to(p.out_idx_dtype)
+        if not torch.equal(indices[~valid], torch.full_like(indices[~valid], p.idx_oob_fill_value)):
+            raise AssertionError("padding sentinel changed; offsets must not apply to padding")
+        if not torch.equal(indices, expected_indices) or not torch.equal(output_idx, expected_indices):
+            raise AssertionError(f"preallocated indices mismatch (reverse={reverse})")
+        if return_value:
+            if values is None or values.dtype != p.dtype:
+                raise AssertionError("returned values missing or wrong dtype")
+            expected_values = t.input.gather(
+                1, torch.where(valid, source_indices, 0)
+            ).masked_fill(~valid, p.value_oob_fill_value)
+            if not torch.equal(values, expected_values):
+                raise AssertionError("preallocated gathered values or value padding mismatch")
+        elif values is not None:
+            raise AssertionError("return_value=False returned values")
+
+
+@torch.inference_mode()
+def run_case(case):
+    p = case.param
+    if case.kind == "reuse":
+        check_preallocated_reuse(p)
+    else:
+        t = length_case(p) if case.kind == "lengths" else generate_testcase(p)
+        check_result(p, t, call_topk(p, t))
+
+
+@torch.inference_mode()
+def run_stream_checks(dtype):
+    device_module = torch.get_device_module(torch.accelerator.current_accelerator())
+    stream = device_module.Stream()
+    for return_value in (False, True):
+        p = TestParam(128, 16384, 512, 290, dtype=dtype,
+                      return_value=return_value, enable_end_position=True,
+                      enable_output_idx_offset=True)
+        with device_module.stream(stream):
+            data = generate_testcase(p)
+            result = call_topk(p, data)
+        stream.synchronize()
+        check_result(p, data, result)
+
+        graph = device_module.CUDAGraph()
+        with device_module.graph(graph, stream=stream):
+            result = call_topk(p, data, result[1])
+        for _ in range(2):
+            with device_module.stream(stream):
+                data.input.neg_()
+                graph.replay()
+            stream.synchronize()
+            check_result(p, data, result)
+        print(f"PASS: non-default stream and graph replay dtype={dtype} return_value={return_value}", flush=True)
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Bounded BF16 and FP32 DeepSelect correctness regression suite")
+    parser.add_argument("--quick", action="store_true", help="Run the small initial regression subset")
+    parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--stream-only", action="store_true", help="Check non-default streams and graph replay")
+    args = parser.parse_args()
+    torch.set_default_device(torch.accelerator.current_accelerator())
+    dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
+    if args.stream_only:
+        return run_stream_checks(dtype)
+    return run_cases(build_cases(args.quick, dtype))
+
+
+def run_cases(cases, run_to_finish=False):
+    failures = 0
+    for number, case in enumerate(cases, 1):
+        print(f"[{number}/{len(cases)}] {case.name} seed={case.param.seed}", flush=True)
+        try:
+            run_case(case)
+        except Exception as exc:
+            print(f"FAIL: {case.name}: {exc}", file=sys.stderr, flush=True)
+            traceback.print_exc()
+            failures += 1
+            if not run_to_finish:
+                return 1
+    if failures:
+        print(f"FAIL: {failures}/{len(cases)} cases")
+        return 1
+    print(f"PASS: all {len(cases)} cases")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

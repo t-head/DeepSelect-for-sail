@@ -1,285 +1,129 @@
-import argparse
-import dataclasses
-import math
+from dataclasses import dataclass
 import random
-from typing import Optional, Callable, List, Tuple
-import abc
 
 import torch
-import kernelkit as kk
+
 import deep_select
 
-@dataclasses.dataclass
-class FPConfig:
-    positive_0_as_int: int
-    negative_0_as_int: int
-    positive_inf_as_int: int
-    negative_inf_as_int: int
-    positive_nan: int
-    negative_nan: int
-    smallest_positive_norm: int
-    full_bitmask: int
 
-def get_fp_config(dtype: torch.dtype) -> FPConfig:
-    if dtype == torch.bfloat16:
-        return FPConfig(
-            0x0000, 0x8000,
-            0x7F80, 0xFF80,
-            0x7F81, 0xFF81,
-            0x0100,
-            0xFFFF
-        )
-    elif dtype == torch.float:
-        return FPConfig(
-            0x00000000, 0x80000000,
-            0x7F800000, 0xFF800000,
-            0x7F800001, 0xFF800001,
-            0x00800000,
-            0xFFFFFFFF
-        )
-    else:
-        assert False, f"Unknown dtype: {dtype}"
-
-
-class Distribution(abc.ABC):
-    """
-    Distribution - The base class for all distributions
-    """
-
-    def __init__(self):
-        pass
-
-    def dtype2uint_dtype(self, dtype: torch.dtype):
-        """
-        Convert a dtype to its corresponding (equal-width) integer dtype
-        """
-        return {
-            torch.bfloat16: torch.uint16,
-            torch.float: torch.uint32
-        }[dtype]
-        
-    def generate(self, result: torch.Tensor):
-        """
-        Generate the `input` for `deep_select.topk`, according to a specific distribution
-
-        `result` is a tensor of shape (batch_size, vocab_size).
-        """
-        raise NotImplementedError()
-
-
-class NormalFloatDistribution(Distribution):
-    """
-    A uniform distribution (in terms of floating datatype)
-    """
-
-    def __init__(self, post_proc_func: Optional[Callable] = None):
-        self.post_proc_func = post_proc_func
-
-    def __repr__(self):
-        if self.post_proc_func is None:
-            return f"{self.__class__.__name__}()"
-        return f"{self.__class__.__name__}(post_proc_func={self.post_proc_func.__name__})"
-
-    def generate(self, result: torch.Tensor):
-        data = torch.randn_like(result, dtype=result.dtype)
-        if self.post_proc_func is not None:
-            data = self.post_proc_func(data)
-        result.copy_(data)
-
-
-class UniformUIntDistribution(Distribution):
-    """
-    A uniform distribution (in terms of byte representation)
-    """
-
-    def __init__(self, lower: int, upper: int):
-        assert lower >= 0 and upper >= 0
-        self.lower = lower
-        self.upper = upper
-
-    def __repr__(self):
-        return f"{self.__class__.__name__}(lower=0x{self.lower:08x}, upper=0x{self.upper:08x})"
-
-    def generate(self, result: torch.Tensor):
-        uint_dtype = self.dtype2uint_dtype(result.dtype)
-        data = torch.randint(self.lower, self.upper, result.shape, dtype=torch.long).to(uint_dtype)
-        result.view(uint_dtype).copy_(data)
-
-
-class UintDistributionWithHotspotAndSpecifiedPivot(Distribution):
-    """
-    A distribution that:
-    - Is able to specify hotspot ((number, frequency), which specifies numbers and their frequency)
-    - Is able to specify a particular k-th value
-    """
-
-    def __init__(self, pivot: int | None, topk: int, hotspots: list[tuple[int, int]], allow_nan: bool):
-        self.pivot = pivot
-        self.topk = topk
-        self.hotspots = hotspots
-        self.allow_nan = allow_nan
-    
-    def __repr__(self):
-        return f"{self.__class__.__name__}(pivot={f'0x{self.pivot:08x}' if self.pivot is not None else 'None'}, topk={self.topk}, hotspots={self.hotspots}, allow_nan={self.allow_nan})"
-    
-    def generate(self, result: torch.Tensor):
-        fp_cfg = get_fp_config(result.dtype)
-        uint_dtype = self.dtype2uint_dtype(result.dtype)
-        signed_dtype = {
-            torch.uint16: torch.int16,
-            torch.uint32: torch.int32,
-        }[uint_dtype]
-        result_as_signed = result.view(signed_dtype)
-        batch_size, vocab_size = result.shape
-
-        indices_perm = torch.sort(torch.randn(batch_size, vocab_size, dtype=torch.float), dim=-1).indices   # A batched randperm of shape (batch_size, vocab_size)
-
-        acc_freq = 0
-        def put_values(freq: int, value: torch.Tensor | int):
-            """
-            Put `value` (can be a `torch.Tensor` or `int`) to `result_as_signed[:, indices[:, acc_freq: acc_freq + freq]]`
-            """
-            if freq == 0:
-                return
-            assert freq > 0
-            nonlocal acc_freq
-            cur_indices = indices_perm[:, acc_freq: acc_freq + freq]
-            if isinstance(value, int):
-                value = torch.full_like(cur_indices, value).to(signed_dtype)
-            else:
-                value = value.view(signed_dtype)
-            result_as_signed.scatter_(dim=-1, index=cur_indices, src=value)
-            acc_freq += freq
-
-        # Put `hotspots`
-        for (value, freq) in self.hotspots:
-            put_values(freq, value)
-
-        if self.pivot is not None:
-            # Put values smaller / larger than pivot
-            larger_values_bound = [-1, fp_cfg.positive_nan if self.allow_nan else fp_cfg.positive_inf_as_int]  # Inclusive
-            smaller_values_bound = [-1, fp_cfg.negative_nan if self.allow_nan else fp_cfg.negative_inf_as_int] # Inclusive
-            if (self.pivot & fp_cfg.negative_0_as_int) == 0:
-                # pivot >= 0
-                larger_values_bound[0] = self.pivot
-                smaller_values_bound[0] = fp_cfg.negative_0_as_int
-            else:
-                # pivot < 0
-                larger_values_bound[0] = fp_cfg.positive_0_as_int
-                smaller_values_bound[0] = self.pivot
-                
-            num_pivots = min(random.randint(1, int(self.topk*1.1)), vocab_size - acc_freq)
-            num_larger_values = min(max(self.topk - num_pivots, 0), vocab_size - acc_freq - num_pivots)
-            num_smaller_values = vocab_size - acc_freq - num_pivots - num_larger_values
-            assert num_larger_values >= 0
-            assert num_smaller_values >= 0
-            put_values(num_larger_values, torch.randint(larger_values_bound[0], larger_values_bound[1]+1, (batch_size, num_larger_values), dtype=torch.long).to(uint_dtype))
-            put_values(num_smaller_values, torch.randint(smaller_values_bound[0], smaller_values_bound[1]+1, (batch_size, num_smaller_values), dtype=torch.long).to(uint_dtype))
-            put_values(num_pivots, self.pivot)
-
-        else:
-            num_remaining_elems = vocab_size - acc_freq
-            num_positive_values = random.randint(0, num_remaining_elems)
-            num_negative_values = num_remaining_elems - num_positive_values
-            put_values(num_positive_values, torch.randint(fp_cfg.positive_0_as_int, fp_cfg.positive_inf_as_int+1+(1 if self.allow_nan else 0), (batch_size, num_positive_values), dtype=torch.long).to(uint_dtype))
-            put_values(num_negative_values, torch.randint(fp_cfg.negative_0_as_int, fp_cfg.negative_inf_as_int+1+(1 if self.allow_nan else 0), (batch_size, num_negative_values), dtype=torch.long).to(uint_dtype))
-
-        assert acc_freq == vocab_size
-
-
-@dataclasses.dataclass
+@dataclass
 class TestParam:
     batch_size: int
     vocab_size: int
     topk: int
-    sorted_value: bool
-    sorted_index: bool
-    return_value: bool
-    dtype: torch.dtype
-    out_idx_dtype: torch.dtype
+    seed: int
+    sorted_index: bool = False
+    return_value: bool = False
+    dtype: torch.dtype = torch.bfloat16
+    out_idx_dtype: torch.dtype = torch.int32
     enable_end_position: bool = False
     enable_output_idx_offset: bool = False
-    input_distrib: Distribution = NormalFloatDistribution()
-    idx_oob_fill_value: int = -2147483647
-    value_oob_fill_value: float = -1234123412341234
+    distribution: str = "normal"
+    idx_oob_fill_value: int = -2000003
+    value_oob_fill_value: float = -17.0
+    sorted_value: bool = False
 
-    seed: int = -1
-    check_correctness: bool = True
-    num_runs: int = 10
 
-    def can_run_on_and_clamp(self) -> bool:
-        if kk.is_on_cuda_platform():
-            return True
-        elif kk.is_on_ascend_platform():
-            # The Ascend backend supports bf16 (int32 indices, no sorting by value) and fp32
-            # (int32 or int64 indices, all sort modes).
-            if self.dtype == torch.bfloat16:
-                return self.out_idx_dtype == torch.int32 and not self.sorted_value
-            if self.dtype == torch.float:
-                return self.out_idx_dtype in (torch.int32, torch.int64)
-            return False
-        else:
-            raise RuntimeError("Unknown platform")
-
-@dataclasses.dataclass
+@dataclass
 class Testcase:
     input: torch.Tensor
-    end: Optional[torch.Tensor]
-    output_idx_offset: Optional[torch.Tensor]
+    end: torch.Tensor | None
+    output_idx_offset: torch.Tensor | None
 
-def generate_testcase(p: TestParam):
-    kk.set_random_seed(p.seed)
 
-    stride_alignment = deep_select.get_stride_requirement()[0] // p.dtype.itemsize
-    vocab_size_rounded = int(math.ceil(p.vocab_size / stride_alignment)) * stride_alignment
-    input = torch.empty((p.batch_size, vocab_size_rounded), dtype=p.dtype)
-    input = input[:, :p.vocab_size]
-    p.input_distrib.generate(input)
-    end = torch.randint(0, p.vocab_size, (p.batch_size, ), dtype=torch.int) if p.enable_end_position else None
-    output_idx_offset = torch.randint(-2**30, 2**30, (p.batch_size, ), dtype=torch.int) if p.enable_output_idx_offset else None
-
-    return Testcase(input, end, output_idx_offset)
-
-def stick_unit_test_args(parser: argparse.ArgumentParser):
-    parser.add_argument("-nc", "--no-cooldown", action="store_true", help="Don't call time.sleep() before performance testcases")
-    parser.add_argument("-rf", "--run-to-finish", action="store_true", help="Don't exit when a testcase is failed")
-
-def row_wise_masked_fill_(tensor: torch.Tensor, bound: Optional[torch.Tensor], value):
-    """
-    tensor[:, bound:] = value
-    """
-    if bound is None:
+def fill_scores(x, distribution, seed):
+    if distribution == "normal":
+        x.copy_(torch.randn_like(x))
         return
-    mask = torch.arange(
-        tensor.shape[1], device=tensor.device, dtype=bound.dtype
-    ).unsqueeze(0) >= bound.unsqueeze(1)
-    tensor.masked_fill_(mask, value)
+    mantissa_bits, bits_dtype = (23, torch.int32) if x.dtype == torch.float32 else (7, torch.int16)
+    sign, inf, norm = 1 << (mantissa_bits + 8), 0xFF << mantissa_bits, 1 << mantissa_bits
+    ranges = {"zeros": (0, 1), "positive-subnormals": (1, norm), "negative-subnormals": (sign + 1, sign + norm)}
+    bits = x.view(bits_dtype)
+    if distribution in ranges:
+        bits.copy_(torch.randint(*ranges[distribution], x.shape, device=x.device).to(bits_dtype))
+        return
 
-def safe_gather(tensor: torch.Tensor, dim: int, index: torch.Tensor) -> torch.Tensor:
-    """
-    `torch.gather(tensor, dim, index)`, working around the torch_npu defect above.
+    hotspots = {
+        "signed-zeros-infs": (0, sign, inf, sign | inf),
+        "positive-nan": (inf + 1,),
+        "negative-nan": (sign | (inf + 1),),
+    }[distribution]
+    perm = torch.randn(x.shape, device=x.device).argsort(dim=1)
+    start = 0
+    for value in hotspots:
+        idx = perm[:, start:start + 8]
+        bits.scatter_(1, idx, torch.full_like(idx, value).to(bits_dtype))
+        start += 8
+    upper = inf + 1 if distribution == "signed-zeros-infs" else inf + 2
+    positive_count = random.Random(seed).randint(0, x.size(1) - start)
+    for idx, low in ((perm[:, start:start + positive_count], 0), (perm[:, start + positive_count:], sign)):
+        values = torch.randint(low, low + upper, idx.shape, device=x.device).to(bits_dtype)
+        bits.scatter_(1, idx, values)
 
-    Only the buggy pattern (NPU + dim=1 on 2-D tensors + >= 2**31 source elements)
-    is row-chunked; everything else is a plain `torch.gather`.
-    """
-    _CHUNK_ROWS = 1024
-    needs_workaround = (
-        tensor.device.type == "npu"
-        and dim == 1
-        and tensor.dim() == 2
-        and index.dim() == 2
-        and tensor.numel() >= 2**31
+
+def generate_testcase(p):
+    torch.manual_seed(p.seed)
+    alignment = deep_select.get_stride_requirement()[0] // p.dtype.itemsize
+    stride = (p.vocab_size + alignment - 1) // alignment * alignment
+    scores = torch.empty((p.batch_size, stride), dtype=p.dtype, device=torch.accelerator.current_accelerator())[:, :p.vocab_size]
+    fill_scores(scores, p.distribution, p.seed)
+    end = torch.randint(p.vocab_size, (p.batch_size,), dtype=torch.int32, device=torch.accelerator.current_accelerator()) if p.enable_end_position else None
+    offset = torch.randint(-2**30, 2**30, (p.batch_size,), dtype=torch.int32, device=torch.accelerator.current_accelerator()) if p.enable_output_idx_offset else None
+    return Testcase(scores, end, offset)
+
+
+def call_topk(p, data, output_idx=None):
+    return deep_select.topk(
+        data.input, p.topk, sorted=p.sorted_value, end=data.end, indices_type=p.out_idx_dtype, sorted_index=p.sorted_index,
+        output_idx=output_idx, output_idx_offset=data.output_idx_offset, idx_oob_fill_value=p.idx_oob_fill_value,
+        value_oob_fill_value=p.value_oob_fill_value, return_value=p.return_value, abort_when_nan_found=False,
     )
-    if not needs_workaround:
-        return torch.gather(tensor, dim, index)
 
-    parts = []
-    for row0 in range(0, tensor.size(0), _CHUNK_ROWS):
-        parts.append(
-            torch.gather(
-                tensor[row0: row0 + _CHUNK_ROWS],
-                dim,
-                index[row0: row0 + _CHUNK_ROWS],
-            )
-        )
-    return torch.cat(parts, dim=0)
+
+def check_result(p, data, result):
+    values, indices = result
+    assert indices.shape == (p.batch_size, p.topk) and indices.dtype == p.out_idx_dtype, "index shape or dtype"
+    assert (values is not None) == p.return_value, "return_value"
+    if p.return_value:
+        assert values.shape == indices.shape and values.dtype == data.input.dtype, "value shape or dtype"
+
+    columns = torch.arange(p.vocab_size, device=indices.device)
+    slots = torch.arange(p.topk, device=indices.device)
+    chunk = max(1, (4 << 20) // p.vocab_size)
+    for start in range(0, p.batch_size, chunk):
+        rows = slice(start, start + chunk)
+        scores, idx = data.input[rows], indices[rows]
+        end = data.end[rows] if data.end is not None else torch.full_like(idx[:, 0], p.vocab_size)
+        in_range = columns < end[:, None]
+        nan_rows = (scores.isnan() & in_range).any(dim=1)
+        if p.dtype == torch.bfloat16:
+            # BF16 skips the NaN check on rows with at most K elements, so their outputs remain checkable.
+            nan_rows &= end > p.topk
+        assert (idx[nan_rows, 0] == 0x3F3F3F3F).all(), "NaN sentinel"
+        active = ~nan_rows[:, None]
+        valid = slots < end[:, None]
+        assert (idx[active & ~valid] == p.idx_oob_fill_value).all(), "index padding"
+
+        src = idx.long()
+        if data.output_idx_offset is not None:
+            src = src - data.output_idx_offset[rows, None]
+        assert ((src >= 0) & (src < end[:, None]))[valid & active].all(), "index out of bounds"
+        ordered = src.masked_fill(~valid, p.vocab_size).sort(dim=1).values
+        assert (ordered[:, 1:] != ordered[:, :-1])[valid[:, 1:] & active].all(), "duplicate index"
+        if p.sorted_value:
+            assert (values[rows][:, :-1] >= values[rows][:, 1:])[valid[:, 1:] & active].all(), "value order"
+        if p.sorted_index:
+            assert (src == ordered)[valid & active].all(), "index order"
+
+        safe_idx = src.masked_fill(~(valid & active), 0)
+        picked = scores.gather(1, safe_idx)
+        if p.return_value:
+            expected = picked.masked_fill(~valid, p.value_oob_fill_value)
+            assert torch.equal(values[rows][~nan_rows].view(torch.int16),
+                               expected[~nan_rows].view(torch.int16)), "gathered value or padding"
+
+        # Rows with at most K elements are covered by bounds, uniqueness and padding.
+        selecting = (end > p.topk) & ~nan_rows
+        remaining = scores.masked_fill(~in_range, -torch.inf)
+        remaining.scatter_(1, safe_idx, -torch.inf)
+        assert (picked.amin(dim=1) >= remaining.amax(dim=1))[selecting].all(), "omitted a higher score"
