@@ -1,0 +1,33 @@
+import os
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+def device_build_ext(base, compiler, arch, includes, sources):
+    class DeviceBuild(base):
+        def build_extensions(self):
+            jobs = int(os.environ.get("MAX_JOBS", "4"))
+            if jobs < 1:
+                raise ValueError("MAX_JOBS must be positive")
+            build_dir = Path(self.build_temp).resolve()
+            flags = [compiler, arch, "-std=c++20", "-O3", "-Xcompiler", "-fPIC"]
+            flags.extend("-I" + str(path) for path in includes)
+
+            def compile_source(item):
+                source, suffix, extra_flags = item
+                output = build_dir / Path(source).with_suffix(suffix)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                command = [*flags, *extra_flags, "-c", source, "-o", str(output)]
+                self.announce(" ".join(command), level=2)
+                subprocess.run(command, check=True)
+                return str(output)
+
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                objects = list(pool.map(compile_source, sources))
+            for extension in self.extensions:
+                extension.extra_objects.extend(objects)
+                extension.depends.extend(objects)
+            super().build_extensions()
+
+    return DeviceBuild
