@@ -8,7 +8,7 @@ For TopK issues, include the input shape, data type, row stride, `k`, valid leng
 
 ## Build a development version
 
-Run the commands below from the repository root in an environment with the 890P SDK and PPU PyTorch installed. For build requirements and installation details, see the [README](README.md#build-and-install).
+Run the commands below from the repository root in an environment with the PPU SDK and PPU PyTorch installed. For build requirements and installation details, see the [README](README.md#build-and-install).
 
 ```bash
 git submodule update --init --recursive
@@ -24,7 +24,7 @@ Sync the ACTLIZE submodule after switching commits. If you change the template i
 
 ## Run tests
 
-Choose tests based on the scope of your change and run them on the 890P with the wheel you just built.
+Choose tests based on the scope of your change and run them on PPU with the wheel you just built.
 
 | Area changed | Test command |
 | --- | --- |

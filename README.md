@@ -1,6 +1,6 @@
 # DeepSelect for SAIL
 
-DeepSelect provides BF16 and FP32 TopK on the 890P. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
+DeepSelect provides BF16 and FP32 TopK on Zhenwu 810E and Zhenwu M890. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
 
 ## Get the source
 
@@ -15,7 +15,16 @@ Build from a Git checkout with the ACTLIZE submodule initialized.
 
 ## Build and install
 
-Build and install locally in an environment with the 890P SDK and PPU PyTorch installed. The example below uses Python 3.12 and PyTorch 2.13.
+Build locally with the PPU SDK and PPU PyTorch. The examples below use Python 3.12 and PyTorch 2.13.
+
+When `DEEP_SELECT_PPU_ARCH` is unset or set to `auto`, `setup.py` automatically selects the build target. It runs `hgcc -arch=native --dryrun -x hg /dev/null -o /dev/null` and uses the architecture number reported in `__HGGC_ARCH__` to select an explicit compiler target.
+
+| `DEEP_SELECT_PPU_ARCH` | Target device | `__HGGC_ARCH__` |
+| --- | --- | --- |
+| `ppu_10` | Zhenwu 810E | `100` |
+| `ppu_15` | Zhenwu M890 | `150` |
+
+The following commands detect the native architecture, then install the resulting wheel.
 
 ```bash
 export PPU_SDK=/usr/local/PPU_SDK
@@ -23,6 +32,15 @@ source "$PPU_SDK/envsetup.sh"
 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
 python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
 ```
+
+Set the target explicitly to skip automatic detection, for example on a build host without a PPU. Run the command for the device you intend to use.
+
+```bash
+DEEP_SELECT_PPU_ARCH=ppu_10 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist/ppu_10
+DEEP_SELECT_PPU_ARCH=ppu_15 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist/ppu_15
+```
+
+The build fails if the value is invalid or automatic detection cannot resolve a supported target. Each wheel contains device code for a single target. Keep the output for each target in a separate directory and install the wheel that matches your device.
 
 The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds use separate compiler options for the register and histogram implementations in `general_topk.cu`. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 
