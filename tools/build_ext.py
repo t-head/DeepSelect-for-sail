@@ -1,7 +1,35 @@
 import os
+import re
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+
+PPU_ARCH_CODES = {"ppu_10": 100, "ppu_15": 150}
+
+
+def resolve_ppu_arch(compiler, requested):
+    if requested in PPU_ARCH_CODES:
+        return requested, PPU_ARCH_CODES[requested]
+    if requested != "auto":
+        raise ValueError("DEEP_SELECT_PPU_ARCH must be auto, ppu_10, or ppu_15")
+    command = [compiler, "-arch=native", "--dryrun", "-x", "hg", os.devnull, "-o", os.devnull]
+    hint = "Set DEEP_SELECT_PPU_ARCH=ppu_10 or ppu_15 explicitly."
+    try:
+        result = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError(f"hgcc native architecture detection failed: {error}. {hint}") from error
+    if result.returncode:
+        raise RuntimeError(f"hgcc native architecture detection failed. {hint}\n{result.stdout}")
+    for line in result.stdout.splitlines():
+        if not line.lstrip().startswith("#$") and re.search(r"\b(?:error|fatal)\b", line, re.I):
+            raise RuntimeError(f"hgcc native architecture detection failed: {line.strip()}. {hint}")
+    codes = {int(code) for code in re.findall(r"-D__HGGC_ARCH__=(\d+)\b", result.stdout)}
+    for name, code in PPU_ARCH_CODES.items():
+        if codes == {code}:
+            return name, code
+    raise RuntimeError(f"hgcc native architecture detection returned {sorted(codes)}. {hint}")
 
 
 def device_build_ext(base, compiler, arch, includes, sources):

@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include <torch/extension.h>
 
@@ -10,6 +11,57 @@
 #include "ppu_kernels/v3/topk_select.h"
 #include "ppu_kernels/v3_fp32/topk_select.h"
 #include "structs.h"
+
+#ifndef DEEP_SELECT_BUILT_PPU_ARCH
+#error "The native build must define DEEP_SELECT_BUILT_PPU_ARCH"
+#endif
+
+static uint32_t ppu_architecture(const hggcDeviceProp& properties) {
+    using topk_select_fp32::PpuArch;
+    if (properties.major == 8 && properties.minor == 0)
+        return static_cast<uint32_t>(PpuArch::ZHENWU_810E);
+    if (properties.major == 8 && properties.minor == 9)
+        return static_cast<uint32_t>(PpuArch::ZHENWU_M890);
+    return 0;
+}
+
+struct ValidatedPpu {
+    int device = -1;
+    hggcDeviceProp properties{};
+    uint32_t arch = 0;
+    std::optional<topk_select_fp32::ArchPolicy> fp32_policy;
+
+    const topk_select_fp32::ArchPolicy& policy() {
+        using namespace topk_select_fp32;
+        if (!fp32_policy) {
+            auto value = make_arch_policy(static_cast<PpuArch>(arch), properties.multiProcessorCount,
+                                          properties.sharedMemPerBlockOptin,
+                                          properties.maxThreadsPerMultiProcessor);
+            apply_test_policy_overrides(value);
+            validate_arch_policy(value);
+            fp32_policy = value;
+        }
+        return *fp32_policy;
+    }
+};
+
+static ValidatedPpu& validated_ppu(int device) {
+    static thread_local ValidatedPpu cached;
+    if (cached.device == device) return cached;
+    hggcDeviceProp properties{};
+    const auto status = hggcGetDeviceProperties(&properties, device);
+    TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
+    const uint32_t arch = ppu_architecture(properties);
+    TORCH_CHECK(arch != 0, "DeepSelect PPU: unknown architecture for device ", device,
+                " (compatibility capability ", properties.major, ".", properties.minor,
+                "), extension built for architecture code ", DEEP_SELECT_BUILT_PPU_ARCH);
+    TORCH_CHECK(arch == DEEP_SELECT_BUILT_PPU_ARCH,
+                "DeepSelect PPU: extension built for architecture code ", DEEP_SELECT_BUILT_PPU_ARCH,
+                " but device ", device, " (compatibility capability ", properties.major, ".",
+                properties.minor, ") has architecture code ", arch);
+    cached = {device, properties, arch, std::nullopt};
+    return cached;
+}
 
 template<typename OutIdxT, bool SortedIndex, bool ReturnValue>
 static void launch_topk(const TopkSelectArgs &args, bool single_wave) {
@@ -43,6 +95,87 @@ static torch::Tensor allocate_cooperative_workspace(const torch::Tensor &input, 
                                   input.options().dtype(at::kInt));
     args.ppu_workspace = workspace.data_ptr();
     return workspace;
+}
+
+struct TensorRows {
+    uintptr_t first;
+    uint64_t count;
+    uint64_t stride;
+    uint64_t bytes;
+
+    explicit TensorRows(const torch::Tensor &tensor)
+        : first(reinterpret_cast<uintptr_t>(tensor.data_ptr())),
+          count(tensor.dim() == 1 ? 1 : tensor.size(0)),
+          stride(tensor.dim() == 1 ? 0 : tensor.stride(0) * tensor.element_size()),
+          bytes(tensor.size(-1) * tensor.element_size()) {
+        if (count && stride <= bytes) {
+            bytes += (count - 1) * stride;
+            count = 1;
+        }
+    }
+
+    explicit TensorRows(const c10::optional<torch::Tensor> &tensor)
+        : TensorRows(tensor ? TensorRows(*tensor) : TensorRows()) {}
+
+    bool overlaps(const TensorRows &other) const {
+        if (!count || !other.count || !bytes || !other.bytes) return false;
+        if (first + (count - 1) * stride + bytes <= other.first ||
+            other.first + (other.count - 1) * other.stride + other.bytes <= first) return false;
+
+        // A single allocation can contain disjoint views in its row padding.
+        uintptr_t a = first, b = other.first;
+        for (uint64_t i = 0, j = 0; i < count && j < other.count;) {
+            if (a + bytes <= b) {
+                ++i;
+                a += stride;
+            } else if (b + other.bytes <= a) {
+                ++j;
+                b += other.stride;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+private:
+    TensorRows() : first(0), count(0), stride(0), bytes(0) {}
+};
+
+static void dispatch_fp32(TopkSelectArgs args, const torch::Tensor &input,
+                          const c10::optional<torch::Tensor> &end,
+                          const c10::optional<torch::Tensor> &offset,
+                          const c10::optional<torch::Tensor> &output_value,
+                          torch::Tensor &output_index, const topk_select_fp32::ArchPolicy& policy) {
+    const TensorRows scores(input), lengths(end), offsets(offset);
+    const TensorRows indices(output_index), values(output_value);
+    TORCH_CHECK(!indices.overlaps(values), "output_index and output_value rows overlap");
+    auto stage_output = [&](const torch::Tensor &out, const TensorRows &rows,
+                            void *&ptr, uint64_t &stride) -> torch::Tensor {
+        if (!rows.overlaps(scores) && !rows.overlaps(lengths) && !rows.overlaps(offsets)) return {};
+        constexpr int64_t alignment = OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT;
+        const int64_t step = alignment / out.element_size();
+        const int64_t width = (int64_t(args.topk) + step - 1) / step * step;
+        auto buffer = at::empty({args.batch_size, width}, out.options()).narrow(1, 0, args.topk);
+        // A NaN sentinel can leave the other output slots untouched.
+        if (!args.abort_when_nan_found) buffer.copy_(out);
+        ptr = buffer.data_ptr();
+        stride = buffer.stride(0);
+        return buffer;
+    };
+
+    // All input and metadata reads must complete before an overlapping output
+    // is written, including reads in another CTA, retry, or output kernel.
+    at::NoGradGuard no_grad;
+    auto index_buffer = stage_output(output_index, indices, args.output_index, args.stride_output_index_batch);
+    auto value_buffer = output_value ?
+        stage_output(*output_value, values, args.output_value, args.stride_output_value_batch) : torch::Tensor{};
+    if (output_index.scalar_type() == at::kInt)
+        topk_select_fp32::run_topk_select_kernel<int32_t>(args, input, policy);
+    else
+        topk_select_fp32::run_topk_select_kernel<int64_t>(args, input, policy);
+    if (index_buffer.defined()) output_index.copy_(index_buffer);
+    if (value_buffer.defined()) output_value->copy_(value_buffer);
 }
 
 void topk(
@@ -160,13 +293,8 @@ void topk(
 
     c10::cuda::CUDAGuard input_device_guard(input.device());
     const auto device = input.get_device();
-    static thread_local int cached_device = -1;
-    static thread_local hggcDeviceProp properties{};
-    if (cached_device != device) {
-        const auto status = hggcGetDeviceProperties(&properties, device);
-        TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
-        cached_device = device;
-    }
+    auto& device_state = validated_ppu(device);
+    const auto& properties = device_state.properties;
     args.shared_memory_size_per_sm = properties.sharedMemPerBlockOptin;
     args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(device).stream());
 
@@ -174,11 +302,7 @@ void topk(
                 "output_idx dtype must be torch.int32 or torch.int64");
     if (batch_size == 0) return;
     if (is_fp32) {
-        if (output_index_t == at::kInt) {
-            topk_select_fp32::run_topk_select_kernel<int32_t>(args, input, properties.multiProcessorCount);
-        } else {
-            topk_select_fp32::run_topk_select_kernel<int64_t>(args, input, properties.multiProcessorCount);
-        }
+        dispatch_fp32(args, input, end, output_idx_offset, output_value, output_index, device_state.policy());
         return;
     }
 
@@ -247,6 +371,7 @@ static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pa
     TORCH_CHECK(!paged_output_overlaps(out, pages), "output_idx must not overlap page_table");
     TORCH_CHECK(!end || !paged_output_overlaps(out, *end), "output_idx must not overlap end");
     c10::cuda::CUDAGuard guard(input.device());
+    validated_ppu(input.get_device());
     TopkSelectArgs args{};
     args.batch_size = rows; args.vocab_size = width; args.topk = k;
     args.input = input.data_ptr(); args.output_index = out.data_ptr();

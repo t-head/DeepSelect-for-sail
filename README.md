@@ -1,6 +1,6 @@
 # DeepSelect for SAIL
 
-DeepSelect provides BF16 and FP32 TopK on the ZW810E (PPU1.0) and 890P (PPU1.5). The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
+DeepSelect provides BF16 and FP32 TopK on Zhenwu 810E and Zhenwu M890. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
 
 ## Get the source
 
@@ -15,7 +15,12 @@ Build from a Git checkout with the ACTLIZE submodule initialized.
 
 ## Build and install
 
-Build and install locally in an environment with the ZW810E/890P SDK and PPU PyTorch installed. The example below uses Python 3.12 and PyTorch 2.13; if unset, `DEEP_SELECT_PPU_ARCH` defaults to `auto`.
+Build locally with the PPU SDK and PPU PyTorch. The examples use Python 3.12 and PyTorch 2.13. When `DEEP_SELECT_PPU_ARCH` is unset or set to `auto`, the build reads the `__HGGC_ARCH__` number from `hgcc -arch=native --dryrun -x hg /dev/null -o /dev/null`.
+
+| `DEEP_SELECT_PPU_ARCH` | Target device | `__HGGC_ARCH__` |
+| --- | --- | --- |
+| `ppu_10` | Zhenwu 810E | `100` |
+| `ppu_15` | Zhenwu M890 | `150` |
 
 ```bash
 export PPU_SDK=/usr/local/PPU_SDK
@@ -24,17 +29,16 @@ MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
 python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
 ```
 
-Setting the target explicitly skips hardware detection, which is useful for cardless CI or cross builds. For example, to build `ppu_10` for the ZW810E:
+Set the target explicitly to skip detection when cross-compiling or building without a PPU:
 
 ```bash
 DEEP_SELECT_PPU_ARCH=ppu_10 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist/ppu_10
+DEEP_SELECT_PPU_ARCH=ppu_15 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist/ppu_15
 ```
 
-`DEEP_SELECT_PPU_ARCH` accepts `auto`, `ppu_10`, and `ppu_15`. An explicit `ppu_10` or `ppu_15` takes precedence and skips native detection; invalid values fail immediately. Build the two targets separately, since an install package never contains device images for both generations. Keep `ppu_10` build output in a separate directory from `ppu_15` and install the wheel for the matching target.
+The build fails if the value is invalid or detection cannot resolve a supported target. Each wheel contains device code for a single target. Install the wheel that matches your device.
 
-`auto` runs `hgcc -arch=native --dryrun -x hg /dev/null -o /dev/null` once from the same SDK and reads only the `__HGGC_ARCH__` architecture number from the output: `100` maps to `ppu_10` and `150` maps to `ppu_15`. Detection does not identify card models or enumerate visible devices; the actual compile is invoked with an explicit `ppu_10` or `ppu_15`.
-
-The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds use separate compiler options for the register and histogram implementations in `general_topk.cu`. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
+The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds compile `indexer/indexer.cu` twice with separate register and histogram options, and compile `sampler/sampler.cu` and `topk_select_public.cu` once each. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 
 ## Usage
 
@@ -69,9 +73,7 @@ See the [contribution guide](CONTRIBUTING.md) for reporting issues, building dev
 
 BF16 TopK dispatch is implemented in [topk_select.cuh](csrc/ppu_kernels/v3/topk_select.cuh). [topk_short.cuh](csrc/ppu_kernels/v3/topk_short.cuh) handles short rows. [topk_sampled_long.cuh](csrc/ppu_kernels/v3/topk_sampled_long.cuh) implements sample-based selection and multi-CTA execution for long rows. The PyTorch bindings are in `csrc/api.cpp`, and the dispatch configurations are defined in `csrc/ppu_kernels/v3/topk_select.h`.
 
-FP32 dispatch is implemented in [topk_select.h](csrc/ppu_kernels/v3_fp32/topk_select.h). Calls with `k=2048` that return only unsorted indices use the [PPU implementation of SGLang's exact selection algorithm](csrc/ppu_kernels/v3_fp32/general_topk.cu). This path supports `int32` and `int64` indices, per-row valid lengths, output offsets, and padding for short rows. Sampling estimates the filter threshold. Insufficient candidates, overflow, or special values trigger full exact selection. Each call allocates its own workspace and performs device initialization and multi-CTA merging, which supports graph replay with dynamic inputs.
-
-Other FP32 calls use [register-resident selection](csrc/ppu_kernels/v3_fp32/general_topk.cu) in a single kernel when the input has at most 16,384 columns and at least twice as many rows as device compute units, and the call returns only unsorted indices. This path supports per-row valid lengths. Inputs outside these conditions use the existing backend.
+FP32 dispatch is implemented in [topk_select.h](csrc/ppu_kernels/v3_fp32/topk_select.h). It selects among [indexer kernels](csrc/ppu_kernels/v3_fp32/indexer/indexer.cu) for eligible unsorted index-only calls, [sampler kernels](csrc/ppu_kernels/v3_fp32/sampler/sampler.cu) for eligible full-width rows, and [general row kernels](csrc/ppu_kernels/v3_fp32/topk_select_public.cuh). The [architecture policy](csrc/ppu_kernels/v3_fp32/topk_arch_policy.h) enables tuned routes on Zhenwu M890 and general routes on Zhenwu 810E.
 
 Explicit BF16 template instantiations are in `csrc/ppu_kernels/v3/instantiations/`. Run `python3 scripts/generate_instantiations.py` from the repository root to regenerate both BF16 and FP32 files. The FP32 files are in `csrc/ppu_kernels/v3_fp32/instantiations/`. File names follow the upstream convention for index type, ordering, returned values, and kernel configuration. The 30 FP32 files cover two index types, five output modes, and three capacity tiers so the specializations can be compiled separately.
 

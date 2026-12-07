@@ -23,28 +23,3 @@ struct TopkSelectConfig {
     static constexpr uint32_t aiu_buffer_depth = aiu_buffer_depth_;
     static constexpr uint32_t elements_per_segment = elements_per_segment_;
 };
-
-namespace topk_select_fp32 {
-namespace bucket {
-constexpr uint32_t BINS = 16;
-// Keep moderate k1024 overflow for local sorting instead of retrying the row.
-constexpr uint32_t MIN_CAPACITY = 2048;
-struct Header {
-    uint32_t floor[BINS];
-    uint32_t count[BINS + 1];
-    uint32_t nan, retry, above_top;
-};
-}  // namespace bucket
-
-constexpr uint32_t PIVOT_STATE_WORDS = 4;
-constexpr uint32_t PIVOT_WORDS_PER_K = 10;  // 4k greater pairs and k equal pairs.
-
-// Both direct selection and pivot retries use these row kernels for k <= 1024.
-template<typename Index, bool SV, bool SI, bool RV, typename Launch>
-void dispatch_small_row(uint32_t k, Launch launch) {
-    if (k <= 512)
-        launch.template operator()<TopkSelectConfig<float, Index, SV, SI, RV, 512, 512, 1, 8192, 4096, 3>>();
-    else
-        launch.template operator()<TopkSelectConfig<float, Index, SV, SI, RV, 1024, 512, 1, 8192, 4096, 3>>();
-}
-}  // namespace topk_select_fp32
