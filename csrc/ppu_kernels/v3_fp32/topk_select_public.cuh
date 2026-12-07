@@ -1,10 +1,14 @@
 #pragma once
 
-#include "structs.h"
-#include "general_topk.h"
+#include "topk_arch_policy.h"
+#include "topk_arch_traits.cuh"
+
+#include "topk_select_common.cuh"
 #include "ppu_kernels/config.h"
 
 #include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <kerutils/device/device.cuh>
 #include <climits>
 #include <cstdint>
 #include <stdexcept>
@@ -13,6 +17,15 @@
 #include "ppu_kernels/common_parts.cuh"
 
 namespace topk_select_fp32 {
+
+// Both direct selection and pivot retries use these row kernels for k <= 1024.
+template<typename Index, bool SV, bool SI, bool RV, typename Launch>
+void dispatch_small_row(uint32_t k, Launch launch) {
+    if (k <= 512)
+        launch.template operator()<TopkSelectConfig<float, Index, SV, SI, RV, 512, 512, 1, 8192, 4096, 3>>();
+    else
+        launch.template operator()<TopkSelectConfig<float, Index, SV, SI, RV, 1024, 512, 1, 8192, 4096, 3>>();
+}
 
 constexpr uint64_t INVALID_PAIR = (uint64_t(0xff800000u) << 32) | uint32_t(INT_MAX);
 
@@ -45,7 +58,14 @@ public:
     using Base::NUM_RECONSTRUCT_BUCKET_SLOTS;
     using Base::compute_equal_quota_and_prefix;
     using Base::clear_reconstruct_histograms;
-    using Base::take_action_when_have_nan;
+    static __device__ __forceinline__ void take_action_when_have_nan(const TopkSelectArgs& args, uint32_t row) {
+        if (threadIdx.x != 0) return;
+        if (args.abort_when_nan_found) {
+            kerutils::trap();
+        } else {
+            static_cast<OutIdxT*>(args.output_index)[uint64_t(row) * args.stride_output_index_batch] = 0x3f3f3f3f;
+        }
+    }
     using Base::NUM_TAIL_ELEMS;
     using Base::NUM_TAIL_SEGS;
     using Base::NUM_ELEMS_IN_INIT_WINDOW;
@@ -395,7 +415,7 @@ public:
         uint32_t row = block >> shift;
         int length = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
         if (length < 0 || uint32_t(length) > args.vocab_size) {
-            assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
+            if (threadIdx.x == 0) kerutils::trap();
             return;
         }
         uint32_t first = 0;
@@ -438,18 +458,12 @@ public:
         have_nan = __syncthreads_or(have_nan) != 0;
         finish<PARTIAL>(smem, args, row, first, length, survivor_buf, args.topk, have_nan);
     }
-    static __device__ __forceinline__ void merge_kernel_devfunc(
-        const TopkSelectArgs& args, SharedMemoryPlanBase& smem) {
-        uint32_t row = blockIdx.x;
-        int length = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
-        if (length < 0 || uint32_t(length) > args.vocab_size) {
-            assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-            return;
-        }
-        uint32_t count = min(uint32_t(length), args.topk), survivor_buf = 0;
+    template<bool CertifiedNanFree = false, typename Pairs>
+    static __device__ __forceinline__ void select_candidate_pairs(
+        const TopkSelectArgs& args, SharedMemoryPlanBase& smem, uint32_t row, uint32_t length,
+        Pairs input, uint32_t candidates) {
+        uint32_t count = min(length, args.topk), survivor_buf = 0;
         Base::init_shared_memory(smem, threadIdx.x / 32, INVALID_PAIR);
-        uint32_t candidates = args.ppu_split_count * args.topk;
-        const auto input = static_cast<const uint64_t*>(args.ppu_workspace) + uint64_t(row) * candidates;
         if (count) {
             for (uint32_t base = 0; base < candidates; base += NUM_EXTRA_SLOTS) {
                 uint32_t size = min(candidates - base, NUM_EXTRA_SLOTS);
@@ -457,11 +471,16 @@ public:
                 for (uint32_t i = threadIdx.x; i < size; i += NUM_THREADS) {
                     uint64_t pair = input[base + i];
                     smem.incoming_topk_pairs[i] = pair;
-                    have_nan |= uint32_t(pair) != uint32_t(INT_MAX) && is_nan_bits(uint32_t(pair >> 32));
+                    if constexpr (!CertifiedNanFree)
+                        have_nan |= uint32_t(pair) != uint32_t(INT_MAX) && is_nan_bits(uint32_t(pair >> 32));
                 }
-                if (__syncthreads_or(have_nan)) {
-                    take_action_when_have_nan(args, row);
-                    return;
+                if constexpr (CertifiedNanFree) {
+                    __syncthreads();
+                } else {
+                    if (__syncthreads_or(have_nan)) {
+                        take_action_when_have_nan(args, row);
+                        return;
+                    }
                 }
                 reconstruct(smem, size, count, survivor_buf, have_nan);
             }
@@ -493,6 +512,55 @@ public:
                 smem, args, row, length, survivor_buf, threadIdx.x / 32, threadIdx.x & 31);
         }
     }
+
+    // The caller has certified that the flags cover all winners and no NaN.
+    template<typename Mask, typename Column>
+    static __device__ __forceinline__ void select_flagged_pairs(
+        const TopkSelectArgs& args, SharedMemoryPlanBase& smem, uint32_t row,
+        const Mask* masks, uint32_t words, Column column) {
+        constexpr uint32_t mask_bits = sizeof(Mask) * 8;
+        constexpr uint32_t round_capacity = NUM_ELEMS_PER_ROUND / mask_bits;
+        constexpr uint32_t words_per_round = round_capacity < NUM_THREADS ? round_capacity : NUM_THREADS;
+        const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+        const uint32_t warp = threadIdx.x / 32;
+        Base::init_shared_memory(smem, warp, INVALID_PAIR);
+        uint32_t incoming = 0, survivors = 0;
+        bool have_nan = false;
+        for (uint32_t base = 0; base < words; base += words_per_round) {
+            const uint32_t word = base + threadIdx.x;
+            uint32_t mask = threadIdx.x < words_per_round && word < words ? masks[word] : 0;
+            const Prefix prefix = block_prefix<false>(smem.warp_cnt, __popc(mask));
+            uint32_t out = incoming + prefix.exclusive;
+            while (mask) {
+                const uint32_t bit = __ffs(mask) - 1;
+                const uint32_t col = column(word, bit);
+                smem.incoming_topk_pairs[out++] = (uint64_t(scores[col]) << 32) | col;
+                mask &= mask - 1;
+            }
+            __syncthreads();
+            incoming += prefix.total;
+            if (incoming >= RECONSTRUCT_THRESHOLD) {
+                reconstruct(smem, incoming, args.topk, survivors, have_nan);
+                incoming = 0;
+            }
+        }
+        if (incoming) reconstruct(smem, incoming, args.topk, survivors, have_nan);
+        Base::template stage_output_and_epilogue<false>(
+            smem, args, row, args.vocab_size, survivors, warp, threadIdx.x & 31);
+    }
+
+    static __device__ __forceinline__ void merge_kernel_devfunc(
+        const TopkSelectArgs& args, SharedMemoryPlanBase& smem) {
+        const uint32_t row = blockIdx.x;
+        const int length = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
+        if (length < 0 || uint32_t(length) > args.vocab_size) {
+            if (threadIdx.x == 0) kerutils::trap();
+            return;
+        }
+        const uint32_t candidates = args.ppu_split_count * args.topk;
+        const auto* input = static_cast<const uint64_t*>(args.ppu_workspace) + uint64_t(row) * candidates;
+        select_candidate_pairs(args, smem, row, uint32_t(length), input, candidates);
+    }
 };
 
 template<typename Kernel, bool PARTIAL = false>
@@ -509,40 +577,243 @@ void merge_topk_kernel(TopkSelectArgs args) {
     Kernel::merge_kernel_devfunc(args, smem);
 }
 
-inline void check_launch() {
-    auto status = hggcGetLastError();
-    if (status != hggcSuccess) throw std::runtime_error(hggcGetErrorString(status));
-}
-
 template<typename Config>
-void launch_row_ctas(const TopkSelectArgs& args) {
+bool plan_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
     static_assert(std::is_same_v<typename Config::ValueT, float>);
     using Kernel = TopkSelectKernelFP32<Config>;
-    hggcStream_t stream = args.stream;
+    if (!policy.can_fit_static_smem(sizeof(typename Kernel::SharedMemoryPlanBase))) return false;
     if constexpr (Config::max_topk <= 1024) {
         if (args.ppu_split_count > 1) {
             using PartialConfig = TopkSelectConfig<float, int32_t, false, false, true,
                 Config::max_topk, Config::num_threads, 1, Config::elements_per_round, 4096, 3>;
             using PartialKernel = TopkSelectKernelFP32<PartialConfig>;
-            bool bounded_merge = false;
-            if constexpr (std::is_same_v<typename Config::OutIdxT, int32_t> &&
-                          !Config::sorted_value && !Config::sorted_index && !Config::return_value) {
-                bounded_merge = args.end_ptr && args.topk == 512 &&
-                    args.vocab_size > 16384 && args.vocab_size <= 131072 && args.ppu_split_count <= 16;
-            }
-            if (!bounded_merge || !launch_fixed_bounded_partial(args))
-                topk_kernel<PartialKernel, true><<<args.batch_size * args.ppu_split_count, Kernel::NUM_THREADS, 0, stream>>>(args);
-            check_launch();
-            if (bounded_merge)
-                launch_fixed_bounded_merge(args);
-            else
-                merge_topk_kernel<Kernel><<<args.batch_size, Kernel::NUM_THREADS, 0, stream>>>(args);
-            check_launch();
-            return;
+            if (!policy.can_fit_static_smem(sizeof(typename PartialKernel::SharedMemoryPlanBase))) return false;
+            sequence.add(topk_kernel<PartialKernel, true>, args.batch_size * args.ppu_split_count,
+                         Kernel::NUM_THREADS, 0, args);
+            sequence.add(merge_topk_kernel<Kernel>, args.batch_size, Kernel::NUM_THREADS, 0, args);
+            return true;
         }
     }
-    topk_kernel<Kernel><<<args.batch_size, Kernel::NUM_THREADS, 0, stream>>>(args);
-    check_launch();
+    sequence.add(topk_kernel<Kernel>, args.batch_size, Kernel::NUM_THREADS, 0, args);
+    return true;
+}
+
+// Small outputs need only the leading levels of the sorting network.
+__device__ __forceinline__ uint2 sort_short_tile_output(uint2 pair, uint32_t count, uint2* exchange) {
+    constexpr uint32_t Full = 0xffffffffu;
+    const uint32_t thread = threadIdx.x;
+    for (uint32_t width = 2; width < 2 * count; width *= 2) {
+        for (uint32_t distance = width / 2; distance; distance /= 2) {
+            uint2 peer;
+            if (distance < 32) {
+                peer = {__shfl_xor_sync(Full, pair.x, distance), __shfl_xor_sync(Full, pair.y, distance)};
+            } else {
+                store_shared_pair(exchange + thread, pair.x, pair.y);
+                __syncthreads();
+                peer = load_shared_pair(exchange + (thread ^ distance));
+                __syncthreads();
+            }
+            const bool descending_half = ((thread & width) == 0) == ((thread & distance) == 0);
+            const bool lower = pair.x < peer.x || (pair.x == peer.x && pair.y > peer.y);
+            const bool higher = pair.x > peer.x || (pair.x == peer.x && pair.y < peer.y);
+            if (descending_half ? lower : higher) pair = peer;
+        }
+    }
+    return pair;
+}
+
+template<uint32_t Threads, uint32_t MaxK>
+union PublicShortTileScratch {
+    using Sort = cub::BlockRadixSort<uint32_t, Threads, MaxK / Threads, uint32_t, 4, true>;
+    using SortScratch = std::conditional_t<Threads == 512 && MaxK == 512,
+                                           uint2[MaxK], typename Sort::TempStorage>;
+    RowShared<Threads / 32, false> rank;
+    SortScratch sort;
+};
+
+template<typename Index, uint32_t Capacity, uint32_t Threads, uint32_t MaxK>
+__global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectArgs args) {
+    constexpr uint32_t Warps = Threads / 32;
+    constexpr uint32_t Items = Capacity / Threads;
+    constexpr uint32_t OutItems = MaxK / Threads;
+    using Sort = typename PublicShortTileScratch<Threads, MaxK>::Sort;
+    constexpr bool CompactSort = Threads == 512 && OutItems == 1;
+    __shared__ PublicShortTileScratch<Threads, MaxK> temporary;
+    __shared__ uint32_t columns[MaxK];
+
+    const uint32_t row = blockIdx.x, thread = threadIdx.x;
+    const uint32_t warp = thread / 32, lane = thread % 32;
+    const uint32_t width = args.vocab_size, count = min(width, args.topk);
+    const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+    auto* indices = static_cast<Index*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+    auto* values = static_cast<uint32_t*>(args.output_value) + uint64_t(row) * args.stride_output_value_batch;
+    const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+
+    uint32_t keys[Items >= 16 ? 32 : Items]{};
+    uint32_t active = 0, low = 0xffffffffu, high = 0;
+    bool has_nan = false;
+    #pragma unroll
+    for (uint32_t item = 0; item < Items; ++item) {
+        const uint32_t column = item * Threads + thread;
+        if (column < width) {
+            const uint32_t bits = scores[column];
+            const uint32_t key = canonical_key_from_bits(bits);
+            keys[item] = key;
+            active |= 1u << item;
+            low = min(low, key);
+            high = max(high, key);
+            has_nan |= is_nan_bits(bits);
+        }
+    }
+    if (__syncthreads_or(has_nan)) {
+        if (thread == 0) {
+            if (args.abort_when_nan_found) kerutils::trap();
+            else indices[0] = 0x3f3f3f3f;
+        }
+        return;
+    }
+
+    low = __reduce_min_sync(0xffffffffu, low);
+    high = __reduce_max_sync(0xffffffffu, high);
+    if (lane == 0) {
+        temporary.rank.minima[warp] = low;
+        temporary.rank.maxima[warp] = high;
+    }
+    __syncthreads();
+    low = __reduce_min_sync(0xffffffffu, lane < Warps ? temporary.rank.minima[lane] : 0xffffffffu);
+    high = __reduce_max_sync(0xffffffffu, lane < Warps ? temporary.rank.maxima[lane] : 0u);
+    if (count == width || low == high) {
+        for (uint32_t i = thread; i < count; i += Threads) columns[i] = i;
+    } else {
+        uint32_t above = 0, ties = 0;
+        if constexpr (Items >= 16) {
+            transpose_radix_keys(keys);
+            uint32_t remaining = count, population = width;
+            ties = active;
+            select_digit<30, Warps, false, false, true, false>(
+                keys, temporary.rank, 31 - __clz(low ^ high), warp, lane, ties, above,
+                remaining, population, scores, 0);
+        } else {
+            while (low < high) {
+                const uint32_t distance = high - low;
+                const uint32_t pivot = low + (distance >> 1) + (distance & 1u);
+                uint32_t local = 0;
+                #pragma unroll
+                for (uint32_t item = 0; item < Items; ++item) local += keys[item] >= pivot;
+                const uint32_t total = __reduce_add_sync(0xffffffffu, local);
+                if (lane == 0) temporary.rank.counts[0][warp] = total;
+                __syncthreads();
+                const uint32_t rank = __reduce_add_sync(0xffffffffu, lane < Warps ? temporary.rank.counts[0][lane] : 0u);
+                __syncthreads();
+                if (rank >= count) low = pivot;
+                else high = pivot - 1;
+                if (rank == count) break;
+            }
+            #pragma unroll
+            for (uint32_t item = 0; item < Items; ++item) {
+                const uint32_t valid = (active >> item) & 1u;
+                above |= uint32_t(valid && keys[item] > low) << item;
+                ties |= uint32_t(valid && keys[item] == low) << item;
+            }
+        }
+        const auto prefix = block_prefix(temporary.rank.counts[0], (__popc(above) << 16) | __popc(ties));
+        const uint32_t budget = count - (prefix.total >> 16);
+        const uint32_t ties_before = min(budget, prefix.exclusive & 65535u);
+        uint32_t out = (prefix.exclusive >> 16) + ties_before;
+        const uint32_t take = min(uint32_t(__popc(ties)), budget - ties_before);
+        for (uint32_t i = 0; i < take; ++i) {
+            above |= ties & (0u - ties);
+            ties &= ties - 1;
+        }
+        while (above) {
+            columns[out++] = uint32_t(__ffs(above) - 1) * Threads + thread;
+            above &= above - 1;
+        }
+    }
+    __syncthreads();
+    uint32_t order[OutItems], index[OutItems];
+    #pragma unroll
+    for (uint32_t j = 0; j < OutItems; ++j) {
+        const uint32_t pos = thread * OutItems + j;
+        index[j] = pos < count ? columns[pos] : 0;
+        if (args.sorted_value) order[j] = pos < count ? ordered_key_from_bits(scores[index[j]]) : 0;
+        else order[j] = pos < count ? ~index[j] : 0;
+    }
+    if (args.sorted_value || args.sorted_index) {
+        if constexpr (CompactSort) {
+            const uint2 sorted = sort_short_tile_output({order[0], index[0]}, count, temporary.sort);
+            order[0] = sorted.x;
+            index[0] = sorted.y;
+        } else {
+            Sort(temporary.sort).SortDescending(order, index);
+        }
+    }
+    uint32_t raw[OutItems];
+    #pragma unroll
+    for (uint32_t j = 0; j < OutItems; ++j) {
+        const uint32_t pos = thread * OutItems + j;
+        if (pos < count) {
+            const uint32_t key = order[j];
+            raw[j] = args.sorted_value ? key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu) : scores[index[j]];
+        }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t j = 0; j < OutItems; ++j) {
+        const uint32_t pos = thread * OutItems + j;
+        if (pos < args.topk) {
+            indices[pos] = pos < count ? Index(int64_t(index[j]) + offset) : Index(args.idx_oob_fill_value);
+            values[pos] = pos < count ? raw[j] : __float_as_uint(args.value_oob_fill_value);
+        }
+    }
+}
+
+template<typename Index, bool SV, bool SI, bool RV, PublicRowSpec Spec>
+using PublicConfig = TopkSelectConfig<float, Index, SV, SI, RV, Spec.max_topk,
+    Spec.threads, 1, Spec.elements_per_round, Spec.reconstruct_threshold, 3>;
+
+template<typename Index>
+bool plan_public_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args,
+                          const ArchPolicy& policy) {
+    const auto select = [&]<bool SV, bool SI, bool RV>() {
+        const auto add = [&]<PublicRowSpec Spec>() {
+            return plan_row_ctas<PublicConfig<Index, SV, SI, RV, Spec>>(sequence, args, policy);
+        };
+        if (args.topk > 1024) return add.template operator()<kPublicK4096_256T>();
+        const bool compact_first = !policy.use_m890_tuned_routes &&
+            policy.waves(args.batch_size) > policy.wide_cta_max_waves;
+        if (!compact_first) {
+            const bool fits = args.topk <= 512 ? add.template operator()<kPublicSmall512T>() :
+                                                 add.template operator()<kPublicLarge512T>();
+            if (fits) return true;
+        }
+        return add.template operator()<kPublicCompact256T>();
+    };
+    if (args.sorted_value) return select.template operator()<true, false, true>();
+    if (args.sorted_index) {
+        if (args.return_value) return select.template operator()<false, true, true>();
+        return select.template operator()<false, true, false>();
+    }
+    if (args.return_value) return select.template operator()<false, false, true>();
+    return select.template operator()<false, false, false>();
+}
+
+template<typename Index>
+bool plan_public_short_tile(KernelSequence& sequence, const TopkSelectArgs& args,
+                            const ArchPolicy& policy) {
+    const auto add = [&]<uint32_t Capacity, uint32_t Threads, uint32_t MaxK>() {
+        if (!policy.can_fit_static_smem(sizeof(PublicShortTileScratch<Threads, MaxK>) + sizeof(uint32_t) * MaxK)) return false;
+        sequence.add(public_short_tile<Index, Capacity, Threads, MaxK>, args.batch_size, Threads, 0, args);
+        return true;
+    };
+    const auto select = [&]<uint32_t Capacity, uint32_t Threads>() {
+        if (args.topk <= 512) return add.template operator()<Capacity, Threads, 512>();
+        return add.template operator()<Capacity, Threads, 1024>();
+    };
+    if (args.vocab_size <= 1024) return select.template operator()<1024, 256>();
+    if (args.vocab_size <= 4096) return select.template operator()<4096, 256>();
+    if (args.vocab_size <= 8192) return select.template operator()<8192, 256>();
+    return select.template operator()<16384, 512>();
 }
 
 }  // namespace topk_select_fp32

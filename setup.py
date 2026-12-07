@@ -26,7 +26,7 @@ def build_options():
     bf16 = generators["source_files"]()
     fp32 = []
     for source in generators["fp32_source_files"]():
-        if source == "csrc/ppu_kernels/v3_fp32/general_topk.cu":
+        if source == "csrc/ppu_kernels/v3_fp32/indexer/indexer.cu":
             fp32.extend([
                 (source, ".register.o", ["-DPPU_TOPK_REGISTER"]),
                 (source, ".histogram.o", ["-DPPU_TOPK_HISTOGRAM", "--no-simt", "-lineinfo"]),
@@ -69,7 +69,7 @@ if not (ACTLIZE / "include/cutlass/cutlass.h").is_file():
 setup(
     name="deep_select",
     version=run_path(str(ROOT / "deep_select/__version__.py"))["__version__"],
-    description="DeepSelect BF16 and FP32 TopK for 810E and 890P",
+    description="DeepSelect BF16 and FP32 TopK for Zhenwu 810E and Zhenwu M890",
     long_description=(ROOT / "README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
     license_files=[

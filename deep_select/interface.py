@@ -34,12 +34,14 @@ def topk(
     element-aligned addresses. Both require contiguous last dimensions and
     row strides aligned as returned by `get_stride_requirement()`. FP32
     index-only, unsorted INT32 K512 calls with explicit `end` and widths
-    513–131072 also accept unaligned input row strides when rows and the
-    input, metadata and output buffers are disjoint. `end` is a contiguous int32 vector of valid
+    513–131072 also accept unaligned input row strides when input rows are
+    disjoint. `end` is a contiguous int32 vector of valid
     row lengths in [0, input.size(1)], defaulting to the full width.
 
     Returns (values, indices) of shape [batch, topk]. Indices use int32 or
-    int64 and can be written into the supplied `output_idx`. Equal scores
+    int64 and can be written into the supplied `output_idx`. With FP32,
+    `output_idx` may overlap input scores, lengths, or index offsets. The
+    results are written after the overlapped data is read. Equal scores
     may return any valid tied index. `sorted_index` sorts the chosen indices,
     and `output_idx_offset` adds a contiguous int32 per-row offset to valid
     indices. Short rows place valid entries first and use the configured

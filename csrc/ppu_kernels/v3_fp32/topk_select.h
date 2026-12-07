@@ -1,21 +1,29 @@
 #pragma once
 
 #include <ATen/ATen.h>
-#include "ppu_kernels/config.h"
+#include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
+#include <optional>
 #include "structs.h"
-#include "general_topk.h"
+#include "topk_arch_policy.h"
+#include "indexer/indexer.h"
+#include "sampler/sampler.h"
 
 namespace topk_select_fp32 {
 
-enum class Backend { row_cta, row_split_merge, row_split_pivot, value_buckets, histogram, bounded, small_topk, fixed_radix };
+enum class Backend {
+    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix, sampler
+};
 
 struct LaunchPlan {
     Backend backend;
     uint32_t num_splits;
     int64_t workspace_words;
+    WideSampleMode sample_mode = WideSampleMode::automatic;
+    SamplerRoute sampler_route = SamplerRoute::none;
 };
-
-constexpr int64_t PIVOT_WORKSPACE_LIMIT_WORDS = (128 * 1024 * 1024) / sizeof(uint32_t);
 
 template<typename Index>
 inline bool use_fixed_radix(const TopkSelectArgs& args) {
@@ -25,18 +33,60 @@ inline bool use_fixed_radix(const TopkSelectArgs& args) {
         args.stride_output_index_batch >= args.topk;
 }
 
+inline bool use_fixed_medium_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
+    return args.vocab_size > 8192 && args.vocab_size <= 16384 &&
+           args.batch_size >= num_multiprocessors && args.batch_size < 4u * num_multiprocessors;
+}
+
+inline bool use_fixed_low_wave_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
+    return args.batch_size < num_multiprocessors && args.vocab_size > 6144 && args.vocab_size <= 8192;
+}
+
+inline bool use_fixed_wide_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
+    return args.batch_size < 4u * num_multiprocessors && args.vocab_size > 16384 &&
+           args.vocab_size <= 32768;
+}
+
+inline bool use_packed_small_k2048(const TopkSelectArgs& args, uint32_t num_cus) {
+    const bool middle = args.batch_size >= 2u * num_cus && args.batch_size < 5u * num_cus;
+    const bool narrow = args.batch_size >= 7u * num_cus && args.batch_size < 8u * num_cus;
+    return (middle && args.vocab_size > 4096 && args.vocab_size <= 7168) ||
+           (narrow && args.vocab_size > 2048 && args.vocab_size <= 2560);
+}
+
+inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolicy& policy) {
+    const uint32_t num_multiprocessors = policy.sched_units;
+    if (!args.end_ptr && args.return_value && args.batch_size >= 2 * num_multiprocessors &&
+        args.vocab_size <= 16384 && args.topk <= 1024)
+        return {Backend::public_short_tile, 1, 0};
+
+    const bool split_batch = policy.use_m890_tuned_routes ? args.batch_size <= 8 :
+                             policy.waves(args.batch_size) <= policy.split_max_waves;
+    if (args.batch_size && split_batch && args.vocab_size >= 65536 && args.topk <= 1024) {
+        uint32_t splits = 1;
+        while (splits < 32 && splits * 2 * args.batch_size <= num_multiprocessors &&
+               splits * 2 * 8192 <= args.vocab_size)
+            splits *= 2;
+        if (splits > 1)
+            return {Backend::row_split_merge, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+    }
+    return {Backend::row_cta, 1, 0};
+}
+
 template<typename Index>
-inline LaunchPlan select_plan(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
+inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPolicy& policy) {
+    const uint32_t num_multiprocessors = policy.sched_units;
     if (use_fixed_radix<Index>(args)) {
         constexpr uint32_t stride_alignment = INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float);
         const bool aligned = args.stride_input_batch % stride_alignment == 0 &&
                              reinterpret_cast<uintptr_t>(args.input) % 16 == 0;
-        // Split an underfilled second wave if the two-part scan fits
-        // within 48 Ki elements per CTA.
+        // Split rows when the next wave would be mostly empty. The
+        // per-partition size limit below bounds register use for wide rows.
         const bool medium_grid = args.vocab_size <= 32768 && args.batch_size < 2u * num_multiprocessors;
-        const bool partial_grid = medium_grid || args.batch_size < num_multiprocessors ||
-            (uint64_t(args.batch_size) * 4 < uint64_t(num_multiprocessors) * 5 &&
-             args.vocab_size <= 96u * 1024);
+        const bool wide_grid = args.vocab_size > 32768 && args.vocab_size <= 96u * 1024 &&
+                               args.batch_size < 3u * num_multiprocessors;
+        const bool partial_grid = medium_grid || wide_grid || args.batch_size < num_multiprocessors ||
+            uint64_t(args.batch_size) * 4 < uint64_t(num_multiprocessors) * 5;
         if (aligned && args.batch_size > 0 && partial_grid &&
             args.vocab_size > 16384) {
             uint32_t splits = 2;
@@ -45,13 +95,29 @@ inline LaunchPlan select_plan(const TopkSelectArgs& args, uint32_t num_multiproc
                 splits *= 2;
             // Also keep each partial CTA within the register capacity.
             while (args.vocab_size > splits * 16384u) splits *= 2;
-            return {Backend::row_split_merge, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+            const bool aligned_output = reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0 &&
+                                        args.stride_output_index_batch % 4 == 0;
+            const auto backend = aligned_output ? Backend::register_split : Backend::row_split_merge;
+            return {backend, splits, int64_t(args.batch_size) * splits * args.topk * 2};
         }
+        if (aligned && args.vocab_size > 32768 && args.vocab_size <= 65536 &&
+            args.batch_size >= 3u * num_multiprocessors && args.batch_size < 4u * num_multiprocessors &&
+            sglang_adaptive_layout<Index>(args, num_multiprocessors))
+            return {Backend::histogram, 1, 0};
         return {Backend::fixed_radix, 1, 0};
     }
+    if (use_k2048_midwidth_exact<Index>(args, num_multiprocessors) ||
+        use_k2048_low_wave_exact<Index>(args, num_multiprocessors) ||
+        use_k2048_large_prefill_exact<Index>(args, num_multiprocessors))
+        return {Backend::histogram, 1, 0};
     const bool index_only = !args.return_value && !args.sorted_value && !args.sorted_index;
     const bool aligned = reinterpret_cast<uintptr_t>(args.input) % 16 == 0 &&
                          reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0;
+    const uint32_t small_tile = args.batch_size < num_multiprocessors ? 4096u : 7168u;
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        args.batch_size < 8u * num_multiprocessors && args.vocab_size > args.topk && args.vocab_size <= small_tile) {
+        return {use_packed_small_k2048(args, num_multiprocessors) ? Backend::bounded : Backend::histogram, 1, 0};
+    }
     const bool reusable_output = index_only || args.vocab_size <= 16384 ||
         (args.end_ptr && aligned && args.topk <= SGLANG_LOCAL_CAPACITY / 2) ||
         (args.topk == 2048 && args.vocab_size <= 32768);
@@ -65,40 +131,103 @@ inline LaunchPlan select_plan(const TopkSelectArgs& args, uint32_t num_multiproc
         (low_occupancy_exact || args.vocab_size > 32768 ||
          (args.vocab_size > args.topk && args.batch_size >= 2 * num_multiprocessors) ||
          (args.vocab_size <= args.topk && args.batch_size >= 8 * num_multiprocessors));
-    if (use_bounded_short_subset<Index>(args, num_multiprocessors))
-        return {Backend::histogram, 1, 0};
     if (index_only && aligned && args.end_ptr &&
         (args.batch_size >= 8 * num_multiprocessors ||
          (sizeof(Index) == 4 && args.topk == 512 && args.batch_size >= 4 * num_multiprocessors)) &&
-        ((args.topk >= 1024 && args.vocab_size > args.topk && args.vocab_size <= 16384) || (args.topk <= SGLANG_LOCAL_CAPACITY / 2 && args.topk >= 256 && args.vocab_size >= 4u * args.topk && args.vocab_size <= 8192)))
+        ((args.topk >= 1024 && args.vocab_size > args.topk &&
+          args.vocab_size <= (sizeof(Index) == 4 && args.topk == 2048 ? 8192u : 16384u)) || (args.topk <= SGLANG_LOCAL_CAPACITY / 2 && args.topk >= 256 && args.vocab_size >= 4u * args.topk && args.vocab_size <= 8192)))
         return {Backend::bounded, 1, 0};
+    // One-wave grids can use register selection up to the 8 Ki tile.
+    const uint32_t narrow_capacity = args.batch_size < 2u * num_multiprocessors ? 8192u : 7168u;
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        args.batch_size >= num_multiprocessors && args.vocab_size > args.topk &&
+        args.vocab_size <= narrow_capacity) {
+        return {Backend::bounded, 1, 0};
+    }
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        args.batch_size < num_multiprocessors && args.vocab_size > args.topk &&
+        args.vocab_size <= 2u * args.topk) {
+        // Two column partitions would each contain at most K elements.
+        // Select from the row directly and skip the identity workspace copy.
+        return {Backend::bounded, 1, 0};
+    }
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        use_fixed_low_wave_tile(args, num_multiprocessors))
+        return {Backend::bounded, 1, 0};
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        (use_fixed_medium_tile(args, num_multiprocessors) || use_fixed_wide_tile(args, num_multiprocessors)))
+        return {Backend::bounded, 1, 0};
+    // Split low-wave long rows into register-resident tiles, with at most
+    // 8 Ki candidates in the exact merge for K=1024.
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 1024 &&
+        args.stride_input_batch % 4 == 0 && args.stride_output_index_batch % 4 == 0 &&
+        args.vocab_size > 65536 && args.vocab_size <= 131072 &&
+        args.batch_size * 2u >= num_multiprocessors &&
+        args.batch_size < 2u * num_multiprocessors) {
+        constexpr uint32_t splits = 8;
+        return {Backend::register_split, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+    }
+    const bool adaptive_layout = sglang_adaptive_layout<Index>(args, num_multiprocessors);
+    const bool two_to_four_waves = args.batch_size >= 2u * num_multiprocessors &&
+        args.batch_size < 4u * num_multiprocessors;
+    const bool wide_four_wave = args.batch_size >= 4u * num_multiprocessors &&
+        args.batch_size < 5u * num_multiprocessors && args.vocab_size > 7u * 16384u;
+    const bool packed_waves = (two_to_four_waves || wide_four_wave ||
+        (args.batch_size >= 5u * num_multiprocessors && args.batch_size < 12u * num_multiprocessors)) &&
+        args.batch_size <= 512u && args.vocab_size > 98304 && args.vocab_size <= 131072;
+    const bool split_widest_rows = two_to_four_waves && args.batch_size < 3u * num_multiprocessors &&
+        args.vocab_size > 15u * 32768u && args.vocab_size <= 524288u;
+    if (sizeof(Index) == 4 && args.topk == 2048 && adaptive_layout && aligned &&
+        args.stride_output_index_batch % 4 == 0 && split_widest_rows) {
+        const uint32_t splits = (8u * num_multiprocessors + args.batch_size - 1u) / args.batch_size;
+        return {Backend::wide_sample, splits,
+                int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS)};
+    }
+    const bool grouped_tail = two_to_four_waves &&
+        args.vocab_size > 7u * 32768u && args.vocab_size <= 262144;
+    const bool grouped_waves = args.batch_size >= 4u * num_multiprocessors &&
+        args.batch_size < 8u * num_multiprocessors && args.vocab_size > 98304 && args.vocab_size <= 262144 &&
+        (args.vocab_size > 147456 ||
+         (args.batch_size >= 5u * num_multiprocessors && args.batch_size < 6u * num_multiprocessors));
+    if (sizeof(Index) == 4 && args.topk == 2048 && adaptive_layout && aligned &&
+        args.stride_output_index_batch % 4 == 0 && (grouped_waves || grouped_tail || packed_waves)) {
+        return {Backend::wide_sample, 1, int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1), WideSampleMode::grouped};
+    }
     // Below four rows per CU, partition wide K2048 scans using the existing
     // certified candidate workspace. Bound the new route to disjoint buffers.
-    bool use_midwidth_workspace = false;
-    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
-        args.vocab_size >= 32768 && args.vocab_size < 65536 && args.stride_input_batch % 4 == 0 &&
-        args.batch_size > 0 && args.batch_size < 4u * num_multiprocessors) {
-        const auto input_begin = reinterpret_cast<uintptr_t>(args.input);
-        const auto output_begin = reinterpret_cast<uintptr_t>(args.output_index);
-        const uint64_t last_row = args.batch_size - 1;
-        const auto input_end = input_begin + (last_row * args.stride_input_batch + args.vocab_size) * sizeof(float);
-        const auto output_end = output_begin + (last_row * args.stride_output_index_batch + args.topk) * sizeof(Index);
-        use_midwidth_workspace = input_end <= output_begin || output_end <= input_begin;
-    }
+    const bool use_midwidth_workspace = sizeof(Index) == 4 && index_only && aligned && args.end_ptr &&
+        args.topk == 2048 && args.vocab_size >= 32768 && args.vocab_size < 65536 &&
+        args.batch_size > 0 && args.batch_size < 4u * num_multiprocessors && adaptive_layout;
     if ((reusable_output && args.topk == 2048) || use_histogram) {
-        if (compact_rank) {
-            if (args.vocab_size > 32768 && args.batch_size < 8 * num_multiprocessors) {
-                uint32_t splits = args.batch_size >= num_multiprocessors ? 4u :
-                    2u * args.batch_size >= num_multiprocessors ? 8u :
-                    args.batch_size >= 8 ? (args.vocab_size <= 65536 ? 8u : 16u) :
-                    (args.vocab_size <= 65536 ? 16u : 32u);
-                return {Backend::histogram, splits, int64_t(args.batch_size) * splits * SGLANG_PART_WORDS};
+        if (!compact_rank) {
+            // A fused row reserves two words per candidate. Amortize this
+            // traffic over a longer scan once the grid exceeds sixteen CU waves.
+            const bool fused_long_rows = sizeof(Index) == 4 &&
+                args.vocab_size >= (args.batch_size <= 16u * num_multiprocessors ? 6u : 10u) *
+                                   SGLANG_SAMPLE_CAPACITY;
+            const bool stream_exact_band = !fused_long_rows && adaptive_layout &&
+                args.batch_size >= 8u * num_multiprocessors &&
+                args.vocab_size >= (sizeof(Index) == 4 && args.topk == 2048 ? 8193u : 32768u) &&
+                args.vocab_size < 131072;
+            const bool split_sample_band = sizeof(Index) == 4 && index_only && adaptive_layout &&
+                args.topk == 2048 && (use_midwidth_workspace || args.vocab_size >= 65536);
+            if (args.batch_size < 2u * num_multiprocessors) {
+                if (split_sample_band) {
+                    const uint32_t splits = std::min(64u, std::max(1u,
+                        (num_multiprocessors * 8 + args.batch_size - 1) / args.batch_size));
+                    return {Backend::histogram, splits,
+                            int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS)};
+                }
+            } else if (!stream_exact_band &&
+                       (use_midwidth_workspace || args.vocab_size >= 65536 ||
+                        (args.vocab_size >= 32768 && args.batch_size >= 8u * num_multiprocessors))) {
+                // The trailing batch policy survives Graph launches.
+                const bool classify_lengths = sizeof(Index) == 4 && args.topk == 2048 && index_only &&
+                    adaptive_layout && args.batch_size >= 8u * num_multiprocessors &&
+                    args.vocab_size >= 32768 && args.vocab_size <= 65536;
+                return {Backend::histogram, 1, int64_t(args.batch_size) * SGLANG_WORKSPACE_WORDS +
+                                                unsigned(classify_lengths)};
             }
-        } else if (use_midwidth_workspace || args.vocab_size >= 65536 ||
-                   (args.vocab_size >= 32768 && args.batch_size >= 8 * num_multiprocessors)) {
-            uint32_t splits = args.batch_size >= 2 * num_multiprocessors ? 1u :
-                std::min(64u, std::max(1u, (num_multiprocessors * 8 + args.batch_size - 1) / args.batch_size));
-            return {Backend::histogram, splits, int64_t(args.batch_size) * SGLANG_WORKSPACE_WORDS};
         }
         return {Backend::histogram, 1, 0};
     }
@@ -108,158 +237,213 @@ inline LaunchPlan select_plan(const TopkSelectArgs& args, uint32_t num_multiproc
         (reusable_output && args.vocab_size <= 16384 && args.batch_size >= 2 * num_multiprocessors))
         return {Backend::bounded, 1, 0};
 
-    if (args.topk == 5 && args.batch_size >= 16 && args.batch_size <= 64 &&
-        args.vocab_size >= 65536 && args.vocab_size <= 131072 &&
-        args.sorted_value && !args.sorted_index && args.return_value &&
-        !args.end_ptr && args.vocab_size % 4 == 0 &&
-        args.stride_input_batch % 4 == 0 && reinterpret_cast<uintptr_t>(args.input) % 16 == 0)
-        return {Backend::small_topk, 1, 0};
-
-    const bool small_buckets = args.batch_size < 32 && args.topk == 1024 && args.vocab_size <= 128 * 1024;
-    const bool large_buckets = args.topk >= 2048 && args.topk <= 4096 && args.vocab_size <= 64 * args.topk;
-    const bool bucket_batch = args.batch_size > 8 || (args.batch_size > 0 && small_buckets);
-    if (bucket_batch && args.batch_size <= 32 && args.sorted_value && !args.end_ptr &&
-        args.vocab_size >= 65536 && (small_buckets || large_buckets)) {
-        int64_t words = sizeof(bucket::Header) / sizeof(uint32_t) + (bucket::BINS + 1) * std::max(args.topk, bucket::MIN_CAPACITY);
-        return {Backend::value_buckets, 1, args.batch_size * words};
-    }
-
-    if (args.batch_size >= 32 && args.batch_size <= 65535 && args.vocab_size >= 65536 &&
-        args.topk >= 256 && args.topk <= 1024 && args.vocab_size <= 1024 * args.topk &&
-        args.return_value && !args.sorted_index && !args.end_ptr &&
-        args.vocab_size % 4 == 0 && args.stride_input_batch % 4 == 0 &&
-        reinterpret_cast<uintptr_t>(args.input) % 16 == 0) {
-        int64_t row_words = PIVOT_STATE_WORDS + PIVOT_WORDS_PER_K * args.topk;
-        int64_t words = args.batch_size * row_words;
-        if (words <= PIVOT_WORKSPACE_LIMIT_WORDS)
-            return {Backend::row_split_pivot, 1, words};
-    }
-
-    if (args.batch_size > 0 && args.batch_size <= 8 && args.vocab_size >= 65536 && args.topk <= 1024) {
-        uint32_t splits = 1;
-        while (splits < 32 && splits * 2 * args.batch_size <= num_multiprocessors &&
-               splits * 2 * 8192 <= args.vocab_size)
-            splits *= 2;
-        if (splits > 1)
-            return {Backend::row_split_merge, splits, int64_t(args.batch_size) * splits * args.topk * 2};
-    }
-    return {Backend::row_cta, 1, 0};
+    return select_public_plan(args, policy);
 }
 
-template<typename Config>
-void launch_row_ctas(const TopkSelectArgs& args);
+template<typename Index>
+bool plan_public_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 
 template<typename Index>
-void launch_value_buckets(const TopkSelectArgs& args);
+bool plan_public_short_tile(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
+
+void plan_fixed_low_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
+void plan_fixed_high_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
+
+inline void validate_arch_policy(const ArchPolicy& policy) {
+    TORCH_CHECK(policy.sched_units && policy.max_threads_per_unit,
+                "DeepSelect PPU: invalid compute unit or thread count");
+    TORCH_CHECK(policy.max_reg_bitplane_elems && policy.max_reg_bitplane_elems <= 32768,
+                "DeepSelect PPU: invalid FP32 register capacity");
+    TORCH_CHECK(policy.max_optin_smem_bytes, "DeepSelect PPU: unavailable shared memory budget");
+    TORCH_CHECK(policy.split_max_waves > 0 && policy.wide_cta_max_waves > 0 &&
+                    policy.wide_sample_min_elems && policy.sampler_buckets_waves > 0,
+                "DeepSelect PPU: invalid FP32 scheduling thresholds");
+}
+
+enum class BackendDomain { indexer, sampler, public_topk };
+
+struct ExecutionPlan {
+    BackendDomain domain;
+    KernelSequence primary;
+    std::optional<KernelSequence> oom;
+};
 
 template<typename Index>
-void launch_row_split_pivot(const TopkSelectArgs& args);
-
-template<typename Index>
-void launch_small_topk(const TopkSelectArgs& args);
-
-template<typename Index>
-void launch_bounded_topk(const TopkSelectArgs& args);
-
-template<typename Index>
-void run_topk_select_kernel(TopkSelectArgs args, const at::Tensor& input, uint32_t num_multiprocessors) {
-    auto plan = select_plan<Index>(args, num_multiprocessors);
-    const bool finalize = args.return_value || args.sorted_value || args.sorted_index;
-    const bool fixed_radix = use_fixed_radix<Index>(args);
-    const bool specialized = plan.backend == Backend::histogram || plan.backend == Backend::bounded || fixed_radix;
-    at::Tensor end_snapshot, offset_snapshot;
-    if (specialized || args.batch_size > 1) {
-        const uintptr_t input_begin = reinterpret_cast<uintptr_t>(args.input);
-        const uintptr_t index_begin = reinterpret_cast<uintptr_t>(args.output_index);
-        const uintptr_t input_end = input_begin + (uint64_t(args.batch_size - 1) * args.stride_input_batch + args.vocab_size) * sizeof(float);
-        const uintptr_t index_end = index_begin + (uint64_t(args.batch_size - 1) * args.stride_output_index_batch + args.topk) * sizeof(Index);
-        const uintptr_t end_begin = reinterpret_cast<uintptr_t>(args.end_ptr);
-        const uintptr_t offset_begin = reinterpret_cast<uintptr_t>(args.output_idx_offset);
-        const uint64_t metadata_bytes = uint64_t(args.batch_size) * sizeof(int32_t);
-        const bool end_overlap = args.end_ptr && end_begin < index_end && index_begin < end_begin + metadata_bytes;
-        const bool offset_overlap = args.output_idx_offset && offset_begin < index_end && index_begin < offset_begin + metadata_bytes;
-        const bool input_overlap = args.vocab_size && input_begin < index_end && index_begin < input_end;
-        if (specialized && (end_overlap || offset_overlap || ((finalize || fixed_radix) && input_overlap))) {
-            TORCH_CHECK(!fixed_radix || args.stride_input_batch % (INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float)) == 0,
-                        "FP32 TopK requires disjoint input, output and metadata for unaligned row strides");
-            plan = {Backend::row_cta, 1, 0};
-        }
-        // A row can overwrite another row's metadata before its CTA starts.
-        if (args.batch_size > 1 && end_overlap) {
-            end_snapshot = at::from_blob(const_cast<int32_t*>(args.end_ptr), {int64_t(args.batch_size)}, input.options().dtype(at::kInt)).clone();
-            args.end_ptr = end_snapshot.data_ptr<int32_t>();
-        }
-        if (args.batch_size > 1 && offset_overlap) {
-            offset_snapshot = at::from_blob(const_cast<int32_t*>(args.output_idx_offset), {int64_t(args.batch_size)}, input.options().dtype(at::kInt)).clone();
-            args.output_idx_offset = offset_snapshot.data_ptr<int32_t>();
-        }
-    }
-    at::Tensor workspace;
-    args.ppu_workspace = nullptr;
-    if (plan.workspace_words) {
-        try {
-            workspace = at::empty({plan.workspace_words}, input.options().dtype(at::kInt));
-            args.ppu_workspace = workspace.data_ptr();
-        } catch (const c10::OutOfMemoryError&) {
-            if (plan.backend == Backend::row_split_merge && fixed_radix)
-                plan = {Backend::fixed_radix, 1, 0};
-            else if (plan.backend == Backend::histogram)
-                plan.workspace_words = 0;
-            else if (plan.backend == Backend::row_split_pivot || plan.backend == Backend::value_buckets)
-                plan = {Backend::row_cta, 1, 0};
-            else
-                throw;
-        }
-    }
+void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectArgs args,
+                          const ArchPolicy& policy) {
+    const uint32_t num_multiprocessors = policy.sched_units;
+    sequence.num_splits = plan.num_splits;
+    sequence.workspace_words = plan.workspace_words;
     args.ppu_split_count = plan.num_splits;
-    auto selection_args = args;
-    if (finalize) selection_args.output_idx_offset = nullptr;
 
     switch (plan.backend) {
         case Backend::fixed_radix:
-            launch_fixed_radix_topk(selection_args, num_multiprocessors);
+            plan_fixed_radix_topk(sequence, args, num_multiprocessors);
             return;
         case Backend::histogram:
-            launch_sglang_topk<Index>(selection_args, num_multiprocessors);
-            if (finalize) launch_topk_output<Index>(args);
+            if constexpr (sizeof(Index) == 4) {
+                plan_sglang_topk<int32_t>(sequence, args, num_multiprocessors);
+                return;
+            }
+            break;
+        case Backend::register_split:
+            plan_register_split(sequence, args);
+            return;
+        case Backend::wide_sample:
+            plan_wide_sample(sequence, args, policy, plan.sample_mode);
             return;
         case Backend::bounded:
-            launch_bounded_topk<Index>(selection_args);
-            if (finalize) launch_topk_output<Index>(args);
-            return;
-        case Backend::small_topk:
-            launch_small_topk<Index>(args);
-            return;
-        case Backend::value_buckets:
-            launch_value_buckets<Index>(args);
-            return;
-        case Backend::row_split_pivot:
-            launch_row_split_pivot<Index>(args);
-            return;
-        case Backend::row_cta:
-        case Backend::row_split_merge: {
-            auto dispatch_capacity = [&]<bool SV, bool SI, bool RV>() {
-                if (args.topk <= 1024) {
-                    dispatch_small_row<Index, SV, SI, RV>(args.topk, [&]<typename Config>() {
-                        launch_row_ctas<Config>(args);
-                    });
-                } else {
-                    launch_row_ctas<TopkSelectConfig<float, Index, SV, SI, RV, 4096, 256, 1, 4096, 4096, 3>>(args);
+            if constexpr (sizeof(Index) == 4) {
+                const bool compact_tile = args.vocab_size > 3584u && args.vocab_size <= 3840u;
+                const bool grouped_short_tile = args.vocab_size > 2560u && args.vocab_size <= 3072u;
+                const bool use_raw_narrow = args.vocab_size > 4096u || grouped_short_tile ||
+                    (args.batch_size >= 32u * num_multiprocessors && !compact_tile) ||
+                    (args.batch_size < 12u * num_multiprocessors && args.vocab_size > 3584u);
+                if (args.end_ptr && args.topk == 2048 &&
+                    args.batch_size >= 8u * num_multiprocessors && args.vocab_size <= 8192u &&
+                    use_raw_narrow) {
+                    plan_fixed_high_wave_narrow(sequence, args);
+                    return;
                 }
-            };
-            if (args.sorted_value) {
-                dispatch_capacity.template operator()<true, false, true>();
-            } else if (args.sorted_index) {
-                if (args.return_value) dispatch_capacity.template operator()<false, true, true>();
-                else                   dispatch_capacity.template operator()<false, true, false>();
-            } else {
-                if (args.return_value) dispatch_capacity.template operator()<false, false, true>();
-                else                   dispatch_capacity.template operator()<false, false, false>();
+                if (args.end_ptr && args.topk == 2048 &&
+                    (use_fixed_low_wave_tile(args, num_multiprocessors) ||
+                     use_packed_small_k2048(args, num_multiprocessors))) {
+                    plan_fixed_low_wave_narrow(sequence, args);
+                    return;
+                }
+                const bool identity_split = args.batch_size < num_multiprocessors &&
+                    args.vocab_size > args.topk && args.vocab_size <= 2u * args.topk;
+                if (args.end_ptr && args.topk == 2048 &&
+                    (identity_split ||
+                     use_fixed_medium_tile(args, num_multiprocessors) ||
+                     use_fixed_wide_tile(args, num_multiprocessors) ||
+                     (args.batch_size >= num_multiprocessors && args.vocab_size <= 7168) ||
+                     (args.batch_size >= 8u * num_multiprocessors && args.vocab_size <= 8192))) {
+                    plan_register_bitplane(sequence, args);
+                    return;
+                }
             }
+            plan_register_bitplane(sequence, args);
             return;
-        }
+        case Backend::sampler:
+            plan_sampler_kernels<Index>(sequence, plan.sampler_route, args);
+            return;
+        case Backend::public_short_tile:
+            if (plan_public_short_tile<Index>(sequence, args, policy)) return;
+            [[fallthrough]];
+        case Backend::row_cta:
+        case Backend::row_split_merge:
+            if (plan_public_row_ctas<Index>(sequence, args, policy)) return;
+            if constexpr (sizeof(Index) == 4) {
+                const bool stream_contract = args.end_ptr && !args.return_value &&
+                    !args.sorted_value && !args.sorted_index && args.topk <= 2048;
+                if (stream_contract && try_plan_indexer_stream(sequence, args, policy)) return;
+            }
+            TORCH_CHECK(false, "DeepSelect PPU: TopK K=", args.topk,
+                " exceeds the available static shared memory budget of ",
+                policy.max_optin_smem_bytes, " bytes");
     }
     TORCH_INTERNAL_ASSERT(false, "unknown PPU FP32 TopK backend");
+}
+
+template<typename Index>
+bool is_indexer_request(const TopkSelectArgs& args, const ArchPolicy& policy) {
+    if constexpr (sizeof(Index) == 4) {
+        const auto input = reinterpret_cast<uintptr_t>(args.input);
+        const auto output = reinterpret_cast<uintptr_t>(args.output_index);
+        const bool aligned_output = output % 16 == 0 && args.stride_output_index_batch % 4 == 0;
+        const bool aligned_input = input % 16 == 0 && args.stride_input_batch % 4 == 0;
+        const bool k512_width = args.topk == 512 && args.vocab_size <= 131072;
+        const bool k1024_width = args.topk == 1024 &&
+            (args.vocab_size <= 16384 ||
+             (args.vocab_size > 65536 && args.vocab_size <= 131072 &&
+              uint64_t(args.batch_size) * 2 >= policy.sched_units && args.batch_size < 2u * policy.sched_units));
+        if (args.batch_size && args.end_ptr && aligned_output &&
+            !args.return_value && !args.sorted_value && !args.sorted_index &&
+            ((aligned_input && (k512_width || k1024_width || args.topk == 2048)) ||
+             (k512_width && args.vocab_size > args.topk))) {
+            const auto rows = uint64_t(args.batch_size - 1);
+            const auto input_end = input + (rows * args.stride_input_batch + args.vocab_size) * sizeof(float);
+            const auto output_end = output + (rows * args.stride_output_index_batch + args.topk) * sizeof(Index);
+            if (input_end <= output || output_end <= input) return true;
+        }
+    }
+    return false;
+}
+
+template<typename Index>
+ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy& policy) {
+    if (is_indexer_request<Index>(args, policy)) {
+        ExecutionPlan result{BackendDomain::indexer, {}, std::nullopt};
+        if (args.vocab_size <= args.topk) {
+            plan_short_identity(result.primary, args, policy.sched_units);
+            return result;
+        }
+        if (!policy.use_m890_tuned_routes) {
+            plan_generic_indexer(result.primary, args, policy);
+            if (result.primary.workspace_words)
+                plan_indexer_oom(result.oom.emplace(), args, policy);
+            return result;
+        }
+        const auto launch = select_indexer_plan<Index>(args, policy);
+        plan_kernel_sequence<Index>(result.primary, launch, args, policy);
+        if (launch.workspace_words) plan_indexer_oom(result.oom.emplace(), args, policy);
+        return result;
+    }
+
+    const auto sampler = plan_sampler(args, policy);
+    constexpr LaunchPlan single_row{Backend::row_cta, 1, 0};
+    if (sampler.route != SamplerRoute::none) {
+        ExecutionPlan result{BackendDomain::sampler, {}, std::nullopt};
+        const LaunchPlan launch{Backend::sampler, 1, sampler.workspace_words, WideSampleMode::automatic, sampler.route};
+        plan_kernel_sequence<Index>(result.primary, launch, args, policy);
+        if (launch.workspace_words)
+            plan_kernel_sequence<Index>(result.oom.emplace(), single_row, args, policy);
+        return result;
+    }
+
+    ExecutionPlan result{BackendDomain::public_topk, {}, std::nullopt};
+    const bool misaligned_indices = reinterpret_cast<uintptr_t>(args.output_index) % 16 != 0 ||
+        args.stride_output_index_batch % (16 / sizeof(Index)) != 0;
+    const bool unaligned_ragged = args.end_ptr && !args.return_value && !args.sorted_value &&
+        !args.sorted_index && misaligned_indices;
+    const auto launch = unaligned_ragged ? single_row : select_public_plan(args, policy);
+    plan_kernel_sequence<Index>(result.primary, launch, args, policy);
+    if (launch.workspace_words)
+        plan_kernel_sequence<Index>(result.oom.emplace(), single_row, args, policy);
+    return result;
+}
+
+inline void apply_test_policy_overrides(ArchPolicy& policy) {
+    if (const char* generic = std::getenv("DEEP_SELECT_FORCE_GENERIC_POLICY"))
+        policy.use_m890_tuned_routes &= std::string_view(generic) != "1";
+    if (const char* limit = std::getenv("DEEP_SELECT_TEST_MAX_SMEM_BYTES")) {
+        const std::string_view text(limit);
+        const auto end = text.data() + text.size();
+        uint32_t bytes = 0;
+        const auto parsed = std::from_chars(text.data(), end, bytes);
+        TORCH_CHECK(parsed.ec == std::errc{} && parsed.ptr == end && bytes,
+                    "DEEP_SELECT_TEST_MAX_SMEM_BYTES must be a positive integer");
+        policy.max_optin_smem_bytes = std::min(policy.max_optin_smem_bytes, bytes);
+    }
+}
+
+template<typename Index>
+void run_topk_select_kernel(TopkSelectArgs args, const at::Tensor& input, const ArchPolicy& policy) {
+    args.ppu_workspace = nullptr;
+    const auto plan = select_execution_plan<Index>(args, policy);
+    const KernelSequence* sequence = &plan.primary;
+    at::Tensor workspace;
+    if (sequence->workspace_words) {
+        try {
+            workspace = at::empty({sequence->workspace_words}, input.options().dtype(at::kInt));
+            args.ppu_workspace = workspace.data_ptr();
+        } catch (const c10::OutOfMemoryError&) {
+            if (!plan.oom) throw;
+            sequence = &*plan.oom;
+        }
+    }
+    sequence->run(args);
 }
 
 }  // namespace topk_select_fp32
