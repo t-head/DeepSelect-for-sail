@@ -1,6 +1,9 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include <hggc_runtime_api.h>
 
@@ -44,3 +47,64 @@ struct TopkSelectArgs {
     void* ppu_workspace = nullptr;
     uint32_t ppu_split_count = PPU_TOPK_SPLIT_COUNT;
 };
+
+namespace topk_select_fp32 {
+
+// The launchers in the device translation units supply the registered host stub,
+// launch dimensions and the optional 32-bit scalar argument. ATen stays in
+// topk_select.h, and no kernel is submitted while the plan is being assembled.
+class KernelSequence {
+    struct Step {
+        const void* kernel;
+        dim3 grid;
+        dim3 block;
+        size_t shared_bytes;
+        uint32_t scalar;
+        bool has_scalar;
+        bool use_index_offset;
+    };
+
+    std::array<Step, 6> steps_{};
+    size_t size_ = 0;
+
+    void append(Step step) {
+        if (size_ == steps_.size())
+            throw std::logic_error("too many FP32 TopK launches in an execution plan");
+        steps_[size_++] = step;
+    }
+
+public:
+    uint32_t num_splits = 1;
+    int64_t workspace_words = 0;
+
+    template <typename Kernel>
+    void add(Kernel kernel, dim3 grid, dim3 block, size_t shared_bytes, const TopkSelectArgs& args) {
+        append({reinterpret_cast<const void*>(kernel), grid, block, shared_bytes,
+                0, false, args.output_idx_offset != nullptr});
+    }
+
+    template <typename Kernel>
+    void add(Kernel kernel, dim3 grid, dim3 block, size_t shared_bytes,
+             const TopkSelectArgs& args, uint32_t scalar) {
+        append({reinterpret_cast<const void*>(kernel), grid, block, shared_bytes,
+                scalar, true, args.output_idx_offset != nullptr});
+    }
+
+    void run(TopkSelectArgs args) const {
+        if (!size_) throw std::logic_error("empty FP32 TopK kernel sequence");
+        args.ppu_split_count = num_splits;
+        for (size_t i = 0; i < size_; ++i) {
+            const auto& step = steps_[i];
+            auto kernel_args = args;
+            if (!step.use_index_offset) kernel_args.output_idx_offset = nullptr;
+            auto scalar = step.scalar;
+            void* parameters[] = {&kernel_args, step.has_scalar ? &scalar : nullptr};
+            auto status = hggcLaunchKernel(step.kernel, step.grid, step.block, parameters,
+                                           step.shared_bytes, args.stream);
+            if (status == hggcSuccess) status = hggcGetLastError();
+            if (status != hggcSuccess) throw std::runtime_error(hggcGetErrorString(status));
+        }
+    }
+};
+
+}  // namespace topk_select_fp32

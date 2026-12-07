@@ -1,6 +1,6 @@
 # DeepSelect for SAIL
 
-DeepSelect provides BF16 and FP32 TopK on 810E and 890P. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
+DeepSelect provides BF16 and FP32 TopK on Zhenwu 810E and Zhenwu M890. The `deep_select.topk()` API supports per-row valid lengths, `int32` or `int64` indices, and an indices-only mode. The PPU kernels use HGGC and TIX.
 
 ## Get the source
 
@@ -15,7 +15,7 @@ Build from a Git checkout with the ACTLIZE submodule initialized.
 
 ## Build and install
 
-With the PPU SDK and PPU PyTorch installed, the build produces one wheel for both 810E and 890P. It also works on a build host without a PPU. The example below uses Python 3.12 and PyTorch 2.13.
+With the PPU SDK and PPU PyTorch installed, the build produces one wheel for both Zhenwu 810E and Zhenwu M890. It also works on a build host without a PPU. The example below uses Python 3.12 and PyTorch 2.13.
 
 ```bash
 export PPU_SDK=/usr/local/PPU_SDK
@@ -24,7 +24,7 @@ MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
 python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
 ```
 
-The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds use separate compiler options for the register and histogram implementations in `general_topk.cu`. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
+The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds compile `indexer/indexer.cu` twice with separate register and histogram options, and compile `sampler/sampler.cu` and `topk_select_public.cu` once each. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 
 ## Usage
 
@@ -59,11 +59,9 @@ See the [contribution guide](CONTRIBUTING.md) for reporting issues, building dev
 
 BF16 TopK dispatch is implemented in [topk_select.cuh](csrc/ppu_kernels/v3/topk_select.cuh). [topk_short.cuh](csrc/ppu_kernels/v3/topk_short.cuh) handles short rows. [topk_sampled_long.cuh](csrc/ppu_kernels/v3/topk_sampled_long.cuh) implements sample-based selection and multi-CTA execution for long rows. The PyTorch bindings are in `csrc/api.cpp`, and the dispatch configurations are defined in `csrc/ppu_kernels/v3/topk_select.h`.
 
-FP32 dispatch is implemented in [topk_select.h](csrc/ppu_kernels/v3_fp32/topk_select.h). Calls with `k=2048` that return only unsorted indices use the [PPU implementation of SGLang's exact selection algorithm](csrc/ppu_kernels/v3_fp32/general_topk.cu). This path supports `int32` and `int64` indices, per-row valid lengths, output offsets, and padding for short rows. Sampling estimates the filter threshold. Insufficient candidates, overflow, or special values trigger full exact selection. Each call allocates its own workspace and performs device initialization and multi-CTA merging, which supports graph replay with dynamic inputs.
+FP32 dispatch is implemented in [topk_select.h](csrc/ppu_kernels/v3_fp32/topk_select.h). It selects among [indexer kernels](csrc/ppu_kernels/v3_fp32/indexer/indexer.cu) for eligible unsorted index-only calls, [sampler kernels](csrc/ppu_kernels/v3_fp32/sampler/sampler.cu) for eligible full-width rows, and [general row kernels](csrc/ppu_kernels/v3_fp32/topk_select_public.cuh). The [architecture policy](csrc/ppu_kernels/v3_fp32/topk_arch_policy.h) enables tuned routes on Zhenwu M890 and general routes on Zhenwu 810E.
 
-Other FP32 calls use [register-resident selection](csrc/ppu_kernels/v3_fp32/general_topk.cu) in a single kernel when the input has at most 16,384 columns and at least twice as many rows as device compute units, and the call returns only unsorted indices. This path supports per-row valid lengths. Inputs outside these conditions use the existing backend.
-
-Explicit BF16 template instantiations are in `csrc/ppu_kernels/v3/instantiations/`. Run `python3 scripts/generate_instantiations.py` from the repository root to regenerate both BF16 and FP32 files. The FP32 files are in `csrc/ppu_kernels/v3_fp32/instantiations/`. File names follow the upstream convention for index type, ordering, returned values, and kernel configuration. The 30 FP32 files cover two index types, five output modes, and three capacity tiers so the specializations can be compiled separately.
+Explicit BF16 template instantiations are in `csrc/ppu_kernels/v3/instantiations/`, and the FP32 public wrapper is in `csrc/ppu_kernels/v3_fp32/topk_select_public.cu`. Run `python3 scripts/generate_instantiations.py` from the repository root to regenerate them. BF16 file names follow the upstream convention for index type, ordering, returned values, and kernel configuration.
 
 After installing the wheel, run the tests and benchmarks below.
 

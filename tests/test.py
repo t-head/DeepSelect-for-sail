@@ -52,7 +52,7 @@ def benchmark(param, repeats, flush_l2):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="890P BF16 and FP32 TopK benchmark")
+    parser = argparse.ArgumentParser(description="Zhenwu PPU's BF16 and FP32 TopK benchmark")
     parser.add_argument("--perf-only", action="store_true", help="Skip the correctness suite before timing")
     parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
     parser.add_argument("--shape", nargs=3, type=int, metavar=("B", "N", "K"))

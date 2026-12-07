@@ -277,7 +277,8 @@ public:
     using LoadBarrierT = std::conditional_t<std::is_same_v<ValueT, float>, pipeline_bar_t, transac_bar_t>;
     static constexpr uint32_t NUM_LOAD_ARRIVALS = NUM_ISSUE_WARPS * (std::is_same_v<ValueT, float> ? 32 : 1);
 
-    static constexpr uint32_t RECONSTRUCT_THRESHOLD = NUM_THREADS == 256 && MAX_TOPK <= 1024 ? 1024 : Config::reconstruct_threshold;
+    static constexpr uint32_t RECONSTRUCT_THRESHOLD =
+        sizeof(ValueT) == 2 && NUM_THREADS == 256 && MAX_TOPK <= 1024 ? 1024 : Config::reconstruct_threshold;
     static_assert(RECONSTRUCT_THRESHOLD >= MAX_TOPK);
 
     static constexpr uint32_t PERM_ADD_BASE = 0x22262226u;
@@ -555,7 +556,7 @@ public:
             uint32_t dst = cute::cast_smem_ptr_to_uint(dst_base + dst_seg_idx * NUM_ELEMS_PER_SEG);
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
             const auto* row = static_cast<const char*>(tensor_map.input) + uint64_t(batch_idx) * tensor_map.stride_input_batch_bytes;
-            // On tc01 BF16 TopK, linear addressing benchmarks faster despite more TSM bank conflicts.
+            // On Zhenwu 810E, linear addressing is faster in BF16 TopK benchmarks despite more TSM bank conflicts for now.
             asm volatile(
                 "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.padz.linear.b16 "
                 "[%0], [%1], {%2, %3, %4, %5, %6, %7}, {%8, %9, %10, %11};\n"
