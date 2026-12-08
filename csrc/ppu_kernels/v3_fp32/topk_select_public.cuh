@@ -780,7 +780,7 @@ bool plan_public_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args,
             return plan_row_ctas<PublicConfig<Index, SV, SI, RV, Spec>>(sequence, args, policy);
         };
         if (args.topk > 1024) return add.template operator()<kPublicK4096_256T>();
-        const bool compact_first = !policy.use_m890_tuned_routes &&
+        const bool compact_first = !policy.use_tuned_public &&
             policy.waves(args.batch_size) > policy.wide_cta_max_waves;
         if (!compact_first) {
             const bool fits = args.topk <= 512 ? add.template operator()<kPublicSmall512T>() :

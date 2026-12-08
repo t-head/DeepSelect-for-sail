@@ -29,8 +29,12 @@ def build_options():
     fp32 = []
     for source in generators["fp32_source_files"]():
         if source == "csrc/ppu_kernels/v3_fp32/indexer/indexer.cu":
+            register_flags = ["-DPPU_TOPK_REGISTER"]
+            # Keep the default register object free of profiling metadata.
+            if os.environ.get("DEEP_SELECT_PPU_PROFILE_LINEINFO") == "1":
+                register_flags.append("-lineinfo")
             fp32.extend([
-                (source, ".register.o", ["-DPPU_TOPK_REGISTER"]),
+                (source, ".register.o", register_flags),
                 (source, ".histogram.o", ["-DPPU_TOPK_HISTOGRAM", "--no-simt", "-lineinfo"]),
             ])
         else:

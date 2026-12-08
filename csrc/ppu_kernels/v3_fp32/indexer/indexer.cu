@@ -331,8 +331,7 @@ void plan_grouped_sample_topk(KernelSequence& sequence, const TopkSelectArgs& ar
 void plan_fixed_medium_k512(KernelSequence& sequence, const TopkSelectArgs& args);
 
 void plan_fixed_radix_topk(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus) {
-    const bool unaligned = args.stride_input_batch % (INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float)) != 0 ||
-                           reinterpret_cast<uintptr_t>(args.input) % 16 != 0;
+    const bool unaligned = !fixed_radix_input_aligned(args);
     if (!unaligned && args.vocab_size > 8192 && args.vocab_size <= FIXED_RADIX_RESIDENT_CAPACITY &&
         args.batch_size >= 8u * num_cus) {
         plan_fixed_bounded_8k_subsets(sequence, args);
@@ -602,24 +601,38 @@ void plan_wide_sample(KernelSequence& sequence, const TopkSelectArgs& args,
     throw std::invalid_argument("unsupported Indexer sampling mode");
 }
 
-void plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
-    if (!policy.use_m890_tuned_routes) {
-        if (!try_plan_indexer_stream(sequence, args, policy))
-            throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer recovery");
-        return;
+template<uint32_t Threads>
+static bool can_fit_indexer_stream(const ArchPolicy& policy) {
+    using Shared = indexer::detail::Shared<Threads>;
+    using Histogram = indexer::detail::StreamingHistogram<Threads>;
+    return policy.can_fit_static_smem(sizeof(Shared) + sizeof(Histogram));
+}
+
+bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
+    if (policy.use_tuned_indexer) {
+        // M890P keeps its fixed recovery launches. Check the budget for 810E.
+        const bool ppu15 = policy.target == PpuTarget::Ppu15;
+        if (policy.waves(args.batch_size) < 4.0f) {
+            if (ppu15 || can_fit_indexer_stream<1024>(policy)) {
+                sequence.add(indexer::stream_exact_midwidth<1024, int32_t>, args.batch_size, 1024, 0, args);
+                return true;
+            }
+        } else if (ppu15 || can_fit_indexer_stream<512>(policy)) {
+            sequence.add(indexer::stream_exact_midwidth<512, int32_t>, args.batch_size, 512, 0, args);
+            return true;
+        }
+        // A missing fallback must not prevent a launch with an available workspace.
+        return try_plan_indexer_stream(sequence, args, policy);
     }
-    if (policy.waves(args.batch_size) < 4.0f)
-        sequence.add(indexer::stream_exact_midwidth<1024, int32_t>, args.batch_size, 1024, 0, args);
-    else
-        sequence.add(indexer::stream_exact_midwidth<512, int32_t>, args.batch_size, 512, 0, args);
+    if (!try_plan_indexer_stream(sequence, args, policy))
+        throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer recovery");
+    return true;
 }
 
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args,
                             const ArchPolicy& policy) {
     const auto add = [&]<uint32_t Threads>() {
-        using Shared = indexer::detail::Shared<Threads>;
-        using Histogram = indexer::detail::StreamingHistogram<Threads>;
-        if (!policy.can_fit_static_smem(sizeof(Shared) + sizeof(Histogram))) return false;
+        if (!can_fit_indexer_stream<Threads>(policy)) return false;
         sequence.num_splits = 1;
         sequence.workspace_words = 0;
         sequence.add(indexer::stream_exact_midwidth<Threads, int32_t>, args.batch_size, Threads, 0, args);
@@ -627,6 +640,11 @@ bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& arg
     };
     return (policy.waves(args.batch_size) <= policy.wide_cta_max_waves &&
             add.template operator()<512>()) || add.template operator()<256>();
+}
+
+void plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
+    if (!try_plan_indexer_stream(sequence, args, policy))
+        throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer");
 }
 
 void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
@@ -652,7 +670,7 @@ void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, 
     }
     // Grouped sampling needs the M890 shared-memory layout. Other devices
     // use the exact streaming kernels below.
-    if (policy.arch == PpuArch::ZHENWU_M890 && aligned_input && args.topk == 2048 &&
+    if (policy.target == PpuTarget::Ppu15 && aligned_input && args.topk == 2048 &&
         args.vocab_size >= policy.wide_sample_min_elems &&
         waves >= policy.split_max_waves && policy.can_fit_static_smem(128 * 1024)) {
         sequence.workspace_words = int64_t(args.batch_size) * SGLANG_WORKSPACE_WORDS;
@@ -663,8 +681,7 @@ void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, 
         sequence.add(indexer::exact_topk<256, int32_t>, args.batch_size, 256, 0, args);
         return;
     }
-    if (!try_plan_indexer_stream(sequence, args, policy))
-        throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer");
+    plan_indexer_stream(sequence, args, policy);
 }
 
 template void plan_sglang_topk<int32_t>(KernelSequence& sequence, const TopkSelectArgs&, uint32_t);

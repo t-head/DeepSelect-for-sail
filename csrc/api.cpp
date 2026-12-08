@@ -16,25 +16,32 @@
 #error "The native build must define DEEP_SELECT_BUILT_PPU_ARCH"
 #endif
 
-static uint32_t ppu_architecture(const hggcDeviceProp& properties) {
-    using topk_select_fp32::PpuArch;
+using topk_select_fp32::PpuTarget;
+
+static constexpr auto kBuiltPpuTargetCode = DEEP_SELECT_BUILT_PPU_ARCH;
+static_assert(kBuiltPpuTargetCode == static_cast<uint32_t>(PpuTarget::Ppu10) ||
+              kBuiltPpuTargetCode == static_cast<uint32_t>(PpuTarget::Ppu15),
+              "DeepSelect PPU: unsupported build target");
+static constexpr auto kBuiltPpuTarget = static_cast<PpuTarget>(kBuiltPpuTargetCode);
+
+static uint32_t runtime_ppu_target_code(const hggcDeviceProp& properties) {
     if (properties.major == 8 && properties.minor == 0)
-        return static_cast<uint32_t>(PpuArch::ZHENWU_810E);
+        return static_cast<uint32_t>(PpuTarget::Ppu10);
     if (properties.major == 8 && properties.minor == 9)
-        return static_cast<uint32_t>(PpuArch::ZHENWU_M890);
+        return static_cast<uint32_t>(PpuTarget::Ppu15);
     return 0;
 }
 
 struct ValidatedPpu {
     int device = -1;
     hggcDeviceProp properties{};
-    uint32_t arch = 0;
     std::optional<topk_select_fp32::ArchPolicy> fp32_policy;
 
     const topk_select_fp32::ArchPolicy& policy() {
         using namespace topk_select_fp32;
         if (!fp32_policy) {
-            auto value = make_arch_policy(static_cast<PpuArch>(arch), properties.multiProcessorCount,
+            auto value = make_arch_policy(kBuiltPpuTarget,
+                                          properties.multiProcessorCount,
                                           properties.sharedMemPerBlockOptin,
                                           properties.maxThreadsPerMultiProcessor);
             apply_test_policy_overrides(value);
@@ -51,15 +58,15 @@ static ValidatedPpu& validated_ppu(int device) {
     hggcDeviceProp properties{};
     const auto status = hggcGetDeviceProperties(&properties, device);
     TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
-    const uint32_t arch = ppu_architecture(properties);
-    TORCH_CHECK(arch != 0, "DeepSelect PPU: unknown architecture for device ", device,
+    const uint32_t target_code = runtime_ppu_target_code(properties);
+    TORCH_CHECK(target_code != 0, "DeepSelect PPU: unknown architecture for device ", device,
                 " (compatibility capability ", properties.major, ".", properties.minor,
-                "), extension built for architecture code ", DEEP_SELECT_BUILT_PPU_ARCH);
-    TORCH_CHECK(arch == DEEP_SELECT_BUILT_PPU_ARCH,
-                "DeepSelect PPU: extension built for architecture code ", DEEP_SELECT_BUILT_PPU_ARCH,
+                "), extension built for architecture code ", kBuiltPpuTargetCode);
+    TORCH_CHECK(target_code == kBuiltPpuTargetCode,
+                "DeepSelect PPU: extension built for architecture code ", kBuiltPpuTargetCode,
                 " but device ", device, " (compatibility capability ", properties.major, ".",
-                properties.minor, ") has architecture code ", arch);
-    cached = {device, properties, arch, std::nullopt};
+                properties.minor, ") has architecture code ", target_code);
+    cached = {device, properties, std::nullopt};
     return cached;
 }
 

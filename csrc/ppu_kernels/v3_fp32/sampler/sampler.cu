@@ -15,7 +15,7 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
     const auto batch = args.batch_size;
     const auto width = args.vocab_size;
     const auto k = args.topk;
-    const bool tuned = policy.use_m890_tuned_routes;
+    const bool tuned = policy.use_tuned_sampler;
     const float waves = policy.waves(batch);
     if (args.sorted_value) {
         const bool top5_direct = tuned ? batch >= 16 && batch <= 64 : waves >= 0.5f && waves <= 2.0f;
