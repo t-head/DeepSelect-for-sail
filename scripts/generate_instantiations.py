@@ -24,15 +24,6 @@ def source_files():
 FP32_PUBLIC = Path("csrc/ppu_kernels/v3_fp32/topk_select_public.cu")
 
 
-def fp32_configurations():
-    modes = ((0, 0, 0), (0, 0, 1), (0, 1, 0), (0, 1, 1), (1, 0, 1))
-    for bits, mode, k in product((32, 64), modes, (512, 1024, 4096)):
-        sv, si, rv = mode
-        threads, elements = (256, 4096) if k == 4096 else (512, 8192)
-        flags = ", ".join("true" if flag else "false" for flag in (sv, si, rv))
-        yield f"TopkSelectConfig<float, int{bits}_t, {flags}, {k}, {threads}, 1, {elements}, 4096, 3, 512>"
-
-
 def fp32_source_files():
     return [
         "csrc/ppu_kernels/v3_fp32/indexer/indexer.cu",
@@ -43,15 +34,15 @@ def fp32_source_files():
 
 def generate_fp32(root):
     instances = "\n".join(
-        f"template void plan_row_ctas<{config}>(KernelSequence&, const TopkSelectArgs&);"
-        for config in fp32_configurations()
+        f"template bool {planner}<int{bits}_t>(KernelSequence&, const TopkSelectArgs&, "
+        "const ArchPolicy&);"
+        for planner in ("plan_public_row_ctas", "plan_public_short_tile")
+        for bits in (32, 64)
     )
     source = (
         '#include "topk_select_public.cuh"\n\n'
         "namespace topk_select_fp32 {\n\n"
         f"{instances}\n\n"
-        "template void plan_public_short_tile<int32_t>(KernelSequence&, const TopkSelectArgs&);\n"
-        "template void plan_public_short_tile<int64_t>(KernelSequence&, const TopkSelectArgs&);\n\n"
         "}  // namespace topk_select_fp32\n"
     )
     path = root / FP32_PUBLIC
