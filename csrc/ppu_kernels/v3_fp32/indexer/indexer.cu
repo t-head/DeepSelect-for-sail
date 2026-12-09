@@ -312,7 +312,8 @@ void plan_grouped_sample_topk(KernelSequence& sequence, const TopkSelectArgs& ar
     };
     const uint32_t slots512 = padded(resident512), slots1024 = padded(resident1024);
     const bool use_1024 = args.batch_size <= 4u * num_cus || uint64_t(slots1024) * 10 < uint64_t(slots512) * 9;
-    if (args.vocab_size <= 131072) {
+    const uint32_t compacted_limit = use_1024 ? 1024u : 512u;
+    if (args.vocab_size <= 131072 && args.batch_size <= compacted_limit) {
         if (use_1024) {
             const uint32_t grid = args.batch_size + (args.batch_size + 31) / 32;
             sequence.add(indexer::sample_collect_compacted_rows<1024>, grid, 1024, 0, args);
@@ -610,7 +611,7 @@ static bool can_fit_indexer_stream(const ArchPolicy& policy) {
 
 bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
     if (policy.use_tuned_indexer) {
-        // M890P keeps its fixed recovery launches. Check the budget for 810E.
+        // M890 keeps its fixed recovery launches. Check the budget for 810E.
         const bool ppu15 = policy.target == PpuTarget::Ppu15;
         if (policy.waves(args.batch_size) < 4.0f) {
             if (ppu15 || can_fit_indexer_stream<1024>(policy)) {
@@ -621,12 +622,9 @@ bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, cons
             sequence.add(indexer::stream_exact_midwidth<512, int32_t>, args.batch_size, 512, 0, args);
             return true;
         }
-        // A missing fallback must not prevent a launch with an available workspace.
-        return try_plan_indexer_stream(sequence, args, policy);
     }
-    if (!try_plan_indexer_stream(sequence, args, policy))
-        throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer recovery");
-    return true;
+    // A missing fallback must not prevent a launch with an available workspace.
+    return try_plan_indexer_stream(sequence, args, policy);
 }
 
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args,
@@ -673,7 +671,7 @@ void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, 
     if (policy.target == PpuTarget::Ppu15 && aligned_input && args.topk == 2048 &&
         args.vocab_size >= policy.wide_sample_min_elems &&
         waves >= policy.split_max_waves && policy.can_fit_static_smem(128 * 1024)) {
-        sequence.workspace_words = int64_t(args.batch_size) * SGLANG_WORKSPACE_WORDS;
+        sequence.workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1);
         plan_grouped_sample_topk(sequence, args, policy);
         return;
     }
