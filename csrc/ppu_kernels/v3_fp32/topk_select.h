@@ -14,7 +14,8 @@
 namespace topk_select_fp32 {
 
 enum class Backend {
-    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix, sampler
+    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix, sampler,
+    indexer_stream
 };
 
 struct LaunchPlan {
@@ -60,7 +61,7 @@ inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolic
         args.vocab_size <= 16384 && args.topk <= 1024)
         return {Backend::public_short_tile, 1, 0};
 
-    const bool split_batch = policy.use_m890_tuned_routes ? args.batch_size <= 8 :
+    const bool split_batch = policy.use_tuned_public ? args.batch_size <= 8 :
                              policy.waves(args.batch_size) <= policy.split_max_waves;
     if (args.batch_size && split_batch && args.vocab_size >= 65536 && args.topk <= 1024) {
         uint32_t splits = 1;
@@ -76,10 +77,16 @@ inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolic
 template<typename Index>
 inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPolicy& policy) {
     const uint32_t num_multiprocessors = policy.sched_units;
+    // Streaming reduces shared histogram group conflicts in this decode band.
+    if (args.topk == 2048 &&
+        policy.k2048_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
+        return {Backend::indexer_stream, 1, 0};
+
     if (use_fixed_radix<Index>(args)) {
-        constexpr uint32_t stride_alignment = INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float);
-        const bool aligned = args.stride_input_batch % stride_alignment == 0 &&
-                             reinterpret_cast<uintptr_t>(args.input) % 16 == 0;
+        const bool aligned = fixed_radix_input_aligned(args);
+        // A single streaming kernel avoids the short-row and tail launches in this band.
+        if (aligned && policy.k512_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
+            return {Backend::indexer_stream, 1, 0};
         // Split rows when the next wave would be mostly empty. The
         // per-partition size limit below bounds register use for wide rows.
         const bool medium_grid = args.vocab_size <= 32768 && args.batch_size < 2u * num_multiprocessors;
@@ -277,6 +284,9 @@ void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectA
     args.ppu_split_count = plan.num_splits;
 
     switch (plan.backend) {
+        case Backend::indexer_stream:
+            plan_indexer_stream(sequence, args, policy);
+            return;
         case Backend::fixed_radix:
             plan_fixed_radix_topk(sequence, args, num_multiprocessors);
             return;
@@ -379,15 +389,14 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
             plan_short_identity(result.primary, args, policy.sched_units);
             return result;
         }
-        if (!policy.use_m890_tuned_routes) {
+        if (!policy.use_tuned_indexer) {
             plan_generic_indexer(result.primary, args, policy);
-            if (result.primary.workspace_words)
-                plan_indexer_oom(result.oom.emplace(), args, policy);
-            return result;
+        } else {
+            const auto launch = select_indexer_plan<Index>(args, policy);
+            plan_kernel_sequence<Index>(result.primary, launch, args, policy);
         }
-        const auto launch = select_indexer_plan<Index>(args, policy);
-        plan_kernel_sequence<Index>(result.primary, launch, args, policy);
-        if (launch.workspace_words) plan_indexer_oom(result.oom.emplace(), args, policy);
+        if (result.primary.workspace_words && !plan_indexer_oom(result.oom.emplace(), args, policy))
+            result.oom.reset();
         return result;
     }
 
@@ -415,8 +424,12 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
 }
 
 inline void apply_test_policy_overrides(ArchPolicy& policy) {
-    if (const char* generic = std::getenv("DEEP_SELECT_FORCE_GENERIC_POLICY"))
-        policy.use_m890_tuned_routes &= std::string_view(generic) != "1";
+    if (const char* generic = std::getenv("DEEP_SELECT_FORCE_GENERIC_POLICY");
+        generic && std::string_view(generic) == "1") {
+        policy.use_tuned_indexer = false;
+        policy.use_tuned_sampler = false;
+        policy.use_tuned_public = false;
+    }
     if (const char* limit = std::getenv("DEEP_SELECT_TEST_MAX_SMEM_BYTES")) {
         const std::string_view text(limit);
         const auto end = text.data() + text.size();

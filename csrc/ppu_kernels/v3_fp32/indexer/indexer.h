@@ -11,9 +11,16 @@ enum class WideSampleMode { automatic, grouped };
 void plan_register_split(KernelSequence& sequence, const TopkSelectArgs& args);
 void plan_wide_sample(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy, WideSampleMode mode);
 void plan_short_identity(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t exec_units);
-void plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
+bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
+void plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
+
+inline bool fixed_radix_input_aligned(const TopkSelectArgs& args) {
+    constexpr uint32_t stride_alignment = INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float);
+    return args.stride_input_batch % stride_alignment == 0 &&
+        reinterpret_cast<uintptr_t>(args.input) % 16 == 0;
+}
 
 // On-chip exact refinement supports K up to half the available candidate slots.
 constexpr uint32_t SGLANG_LOCAL_CAPACITY = 1024;
