@@ -722,8 +722,12 @@ __device__ void speculative_body(
     auto* digits = reinterpret_cast<unsigned*>(candidates);
     if (have_moments && shift >= 32) {
         if (finish_uniform_indices<THREADS, Index>(a, scores, row, len) ||
-            finish_positive_infinity_indices<THREADS, Index>(a, s, scores, row, len, digits) ||
-            finish_narrow_indices<THREADS, Index>(a, s, scores, row, len, digits)) return;
+            (a.topk * sizeof(unsigned) <= sizeof(candidates) &&
+             finish_positive_infinity_indices<THREADS, Index>(a, s, scores, row, len, digits)))
+            return;
+        if constexpr (sizeof(candidates) >= 4096u * sizeof(unsigned)) {
+            if (finish_narrow_indices<THREADS, Index>(a, s, scores, row, len, digits)) return;
+        }
         exact_body<THREADS, Index>(a, s, row);
         return;
     }
