@@ -12,25 +12,26 @@
 #include "ppu_kernels/v3_fp32/topk_select.h"
 #include "structs.h"
 
-static uint32_t ppu_architecture(const hggcDeviceProp& properties) {
-    using topk_select_fp32::PpuArch;
+using topk_select_fp32::PpuTarget;
+
+static std::optional<PpuTarget> runtime_ppu_target(const hggcDeviceProp& properties) {
     if (properties.major == 8 && properties.minor == 0)
-        return static_cast<uint32_t>(PpuArch::ZHENWU_810E);
+        return PpuTarget::Ppu10;
     if (properties.major == 8 && properties.minor == 9)
-        return static_cast<uint32_t>(PpuArch::ZHENWU_M890);
-    return 0;
+        return PpuTarget::Ppu15;
+    return std::nullopt;
 }
 
 struct ValidatedPpu {
     int device = -1;
     hggcDeviceProp properties{};
-    uint32_t arch = 0;
+    PpuTarget target = PpuTarget::Ppu15;
     std::optional<topk_select_fp32::ArchPolicy> fp32_policy;
 
     const topk_select_fp32::ArchPolicy& policy() {
         using namespace topk_select_fp32;
         if (!fp32_policy) {
-            auto value = make_arch_policy(static_cast<PpuArch>(arch), properties.multiProcessorCount,
+            auto value = make_arch_policy(target, properties.multiProcessorCount,
                                           properties.sharedMemPerBlockOptin,
                                           properties.maxThreadsPerMultiProcessor);
             apply_test_policy_overrides(value);
@@ -47,13 +48,13 @@ static ValidatedPpu& validated_ppu(int device) {
     hggcDeviceProp properties{};
     const auto status = hggcGetDeviceProperties(&properties, device);
     TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
-    const uint32_t arch = ppu_architecture(properties);
-    TORCH_CHECK(arch != 0, "DeepSelect PPU: unsupported architecture for device ", device,
+    const auto target = runtime_ppu_target(properties);
+    TORCH_CHECK(target.has_value(), "DeepSelect PPU: unsupported architecture for device ", device,
                 " (compatibility capability ", properties.major, ".", properties.minor,
                 "); supported architecture codes are ",
-                static_cast<uint32_t>(topk_select_fp32::PpuArch::ZHENWU_810E), " and ",
-                static_cast<uint32_t>(topk_select_fp32::PpuArch::ZHENWU_M890));
-    cached = {device, properties, arch, std::nullopt};
+                static_cast<uint32_t>(PpuTarget::Ppu10), " and ",
+                static_cast<uint32_t>(PpuTarget::Ppu15));
+    cached = {device, properties, *target, std::nullopt};
     return cached;
 }
 
