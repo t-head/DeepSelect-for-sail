@@ -11,7 +11,6 @@ For TopK issues, include the input shape, data type, row stride, `k`, valid leng
 Run the commands below from the repository root in an environment with the PPU SDK and PPU PyTorch installed. For build requirements and installation details, see the [README](README.md#build-and-install).
 
 ```bash
-git submodule update --init --recursive
 export PPU_SDK=/usr/local/PPU_SDK
 source "$PPU_SDK/envsetup.sh"
 
@@ -20,7 +19,7 @@ MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w "$wheel_dir"
 python3 -m pip install --force-reinstall --no-deps "$wheel_dir"/deep_select-*.whl
 ```
 
-Sync the ACTLIZE submodule after switching commits. If you change the template instantiation configuration, run `python3 scripts/generate_instantiations.py` and review the generated diff.
+If you change the template instantiation configuration, run `python3 scripts/generate_instantiations.py` and review the generated diff.
 
 ## Run tests
 

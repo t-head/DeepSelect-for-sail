@@ -1,9 +1,8 @@
-include .gitmodules
 include tools/build_ext.py
 include scripts/generate_instantiations.py
-graft csrc
-prune csrc/3rdparty/actlize
-include csrc/3rdparty/actlize/LICENSE.txt
+include csrc/api.cpp csrc/structs.h
+graft csrc/ppu_kernels
+graft csrc/3rdparty/kerutils
 include third_party/sglang/LICENSE-SGLang
 recursive-include tests *.py
 global-exclude *.py[cod] .DS_Store

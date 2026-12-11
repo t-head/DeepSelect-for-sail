@@ -120,7 +120,7 @@ public:
 
     static __device__ __forceinline__
     void clear_histogram_no_sync(SharedMemoryPlan &smem, uint32_t tid) {
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t round = 0; round < NUM_WARPS * 256 / NUM_THREADS; ++round) {
             uint32_t i = round * NUM_THREADS + tid;
             smem.workspace.histogram[i / 256][i % 256] = 0;
@@ -133,11 +133,11 @@ public:
         if (tid < 32) {
             uint32_t counts[8];
             uint32_t local_sum = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < 8; ++j) {
                 uint32_t bin = lane_idx * 8 + j;
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t warp = 0; warp < NUM_WARPS; ++warp) {
                     count += smem.workspace.histogram[warp][bin];
                     smem.workspace.histogram[warp][bin] = 0;
@@ -146,7 +146,7 @@ public:
                 local_sum += count;
             }
             uint32_t suffix = warp_level_exclusive_suffix_sum(local_sum);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (int32_t j = 7; j >= 0; --j) {
                 if (suffix < rank && rank <= suffix + counts[j]) {
                     smem.pivot_bucket = lane_idx * 8 + j;
@@ -173,17 +173,17 @@ public:
         if constexpr (NUM_THREADS >= 256) {
             if (tid < 256) {
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t warp = 0; warp < NUM_WARPS; ++warp)
                     count += smem.workspace.histogram[warp][tid];
                 smem.merged[tid] = count;
             }
         } else {
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t round = 0; round < 256 / NUM_THREADS; ++round) {
                 uint32_t bin = round * NUM_THREADS + tid;
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t warp = 0; warp < NUM_WARPS; ++warp)
                     count += smem.workspace.histogram[warp][bin];
                 smem.merged[bin] = count;
@@ -193,13 +193,13 @@ public:
         if (tid < 32) {
             uint32_t counts[8];
             uint32_t local_sum = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < 8; ++j) {
                 counts[j] = smem.merged[lane_idx * 8 + j];
                 local_sum += counts[j];
             }
             uint32_t suffix = warp_level_exclusive_suffix_sum(local_sum);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (int32_t j = 7; j >= 0; --j) {
                 if (suffix < rank && rank <= suffix + counts[j]) {
                     smem.pivot_bucket = lane_idx * 8 + j;
@@ -216,7 +216,7 @@ public:
     template<uint32_t FIRST, uint32_t BINS, bool CAN_UNDERFILL>
     static __device__ __forceinline__
     void find_coarse_range(SharedMemoryPlan &smem, uint32_t rank, uint32_t tid, uint32_t warp_idx, uint32_t lane_idx) {
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t round = 0; round < (BINS + NUM_THREADS - 1) / NUM_THREADS; ++round) {
             uint32_t bin = round * NUM_THREADS + tid;
             uint32_t bucket = FIRST + bin;
@@ -225,7 +225,7 @@ public:
                     continue;
             }
             uint32_t count = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t rep = 0; rep < COARSE_PLANES; ++rep)
                 count += smem.workspace.coarse_hist[rep][bucket];
             smem.workspace.coarse_hist[0][bucket] = count;
@@ -302,14 +302,14 @@ public:
                                                                            : (high_bucket ^ (NUM_COARSE_BINS / 2)))
                                       : high_bucket;
         uint32_t fine_flip = RAW_KEYS && high_bucket < NUM_COARSE_BINS / 2 ? (NUM_FINE_BINS - 1) : 0u;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
             uint32_t index = packed_element_index(p, tid);
             uint32_t packed_key =
                 p < NUM_REGISTER_KEYS
                     ? register_keys[p]
                     : reinterpret_cast<volatile uint32_t *>(packed_keys[p - NUM_REGISTER_KEYS])[tid];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t half = 0; half < 2; ++half) {
                 if (PADDED_INPUT || FULL_ROW || index + half < end_vocab_idx) {
                     uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -326,7 +326,7 @@ public:
             static_assert(FINE_GROUP_WARPS == 1);
             for (uint32_t bin = lane_idx; bin < NUM_FINE_BINS; bin += 32) {
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t plane = 0; plane < FINE_PLANES; ++plane)
                     count += smem.workspace.fine_hist[warp_idx * FINE_PLANES + plane][bin];
                 smem.workspace.fine_hist[warp_idx * FINE_PLANES][bin] = count;
@@ -335,17 +335,17 @@ public:
         }
         if (warp_idx == 0) {
             uint32_t counts[NUM_FINE_BINS / 32], total = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < NUM_FINE_BINS / 32; ++j) {
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t w = 0; w < FINE_GROUPS; ++w)
                     count += smem.workspace.fine_hist[w * FINE_PLANES][lane_idx * (NUM_FINE_BINS / 32) + j];
                 counts[j] = count;
                 total += count;
             }
             uint32_t suffix = warp_level_exclusive_suffix_sum(total);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (int j = NUM_FINE_BINS / 32 - 1; j >= 0; --j) {
                 if (suffix < high_rank && high_rank <= suffix + counts[j]) {
                     smem.pivot_bucket = lane_idx * (NUM_FINE_BINS / 32) + j;
@@ -404,13 +404,13 @@ public:
             return;
         }
 
-        extern __shared__ CUTE_ALIGNAS(16) char short_wksp_buf[];
+        extern __shared__ __align__(16) char short_wksp_buf[];
         SharedMemoryPlan &smem = *reinterpret_cast<SharedMemoryPlan*>(short_wksp_buf);
         __shared__ uint32_t packed_keys[NUM_SHARED_KEYS == 0 ? 1 : NUM_SHARED_KEYS][NUM_THREADS];
         uint32_t register_keys[REGISTER_STORAGE];
         if constexpr (USE_COARSE) {
             static_assert((COARSE_PLANES * NUM_COARSE_BINS) % NUM_THREADS == 0);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t round = 0; round < COARSE_PLANES * NUM_COARSE_BINS / NUM_THREADS; ++round) {
                 uint32_t i = round * NUM_THREADS + tid;
                 smem.workspace.coarse_hist[i / NUM_COARSE_BINS][i % NUM_COARSE_BINS] = 0;
@@ -423,7 +423,7 @@ public:
         bool have_nan = false;
         constexpr uint32_t NUM_MASK_WORDS = (NUM_PACKED_VALUES * 2 + 31) / 32;
         uint32_t valid_masks[NUM_MASK_WORDS] = {};
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t vector_round = 0; vector_round < NUM_PACKED_VALUES / WORDS_PER_VECTOR; ++vector_round) {
             uint32_t base = (vector_round * NUM_THREADS + tid) * (2 * WORDS_PER_VECTOR);
             uint32_t words[WORDS_PER_VECTOR];
@@ -444,7 +444,7 @@ public:
             }
             if constexpr (!FULL_ROW && !ALIGNED_WIDTH) {
                 if (base < end_vocab_idx && base + 2 * WORDS_PER_VECTOR > args.vocab_size) {
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t word = 0; word < WORDS_PER_VECTOR; ++word) {
                         uint32_t index = base + word * 2;
                         uint32_t lo = index < end_vocab_idx
@@ -460,7 +460,7 @@ public:
                 count = base < end_vocab_idx ? min(8u, end_vocab_idx - base) : 0u;
                 valid_masks[vector_round / 4] |= ((1u << count) - 1u) << (8 * (vector_round % 4));
                 if (count != 0 && count < 8) {
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t word = 0; word < WORDS_PER_VECTOR; ++word) {
                         if (count <= word * 2)
                             words[word] = 0xff80ff80u;
@@ -469,7 +469,7 @@ public:
                     }
                 }
             }
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t word = 0; word < WORDS_PER_VECTOR; ++word) {
                 uint32_t index = base + word * 2;
                 uint32_t lo = words[word] & 0xffffu;
@@ -516,12 +516,12 @@ public:
         if constexpr (USE_COARSE) {
             pivot = find_pivot_coarse_fine(smem, packed_keys, register_keys, args.topk, end_vocab_idx, tid, warp_idx, lane_idx);
         } else {
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
                 uint32_t index = packed_element_index(p, tid);
                 uint32_t packed_key = p < NUM_REGISTER_KEYS ? register_keys[p]
                     : read_packed_key(packed_keys, p - NUM_REGISTER_KEYS, tid);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t half = 0; half < 2; ++half) {
                     if (index + half < end_vocab_idx) {
                         uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -538,12 +538,12 @@ public:
             uint32_t high_bucket = smem.pivot_bucket;
             uint32_t high_rank = smem.rank_in_bucket;
 
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
                 uint32_t index = packed_element_index(p, tid);
                 uint32_t packed_key = p < NUM_REGISTER_KEYS ? register_keys[p]
                     : read_packed_key(packed_keys, p - NUM_REGISTER_KEYS, tid);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t half = 0; half < 2; ++half) {
                     if (index + half < end_vocab_idx) {
                         uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -566,7 +566,7 @@ public:
             uint32_t eq_masks[NUM_MASK_WORDS] = {};
             uint32_t raw_pivot = pivot < 0x8000u ? (~pivot & 65535u) : (pivot ^ 0x8000u);
             uint32_t pivot_x2 = raw_pivot | (raw_pivot << 16);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
                 uint32_t index = packed_element_index(p, tid);
                 uint32_t packed_key = p < NUM_REGISTER_KEYS ? register_keys[p]
@@ -591,7 +591,7 @@ public:
                     gt_masks[2 * p / 32] |= greater;
                     eq_masks[2 * p / 32] |= equal;
                 } else {
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t half = 0; half < 2; ++half) {
                         if (FULL_ROW || index + half < end_vocab_idx) {
                             uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -608,7 +608,7 @@ public:
             }
             uint32_t cnt_gt = 0;
             uint32_t cnt_eq = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t word = 0; word < NUM_MASK_WORDS; ++word) {
                 if constexpr (PADDED_INPUT) {
                     gt_masks[word] &= valid_masks[word];
@@ -620,7 +620,7 @@ public:
             EqGtPrefix selection = compute_equal_quota_and_prefix(smem, cnt_gt, cnt_eq, args.topk, warp_idx, lane_idx);
             uint32_t selected_pos = selection.start_pos;
             uint32_t eq_quota = selection.eq_quota;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t word = 0; word < NUM_MASK_WORDS; ++word) {
                 uint32_t eq_mask = eq_masks[word];
                 uint32_t eq_count = __popc(eq_mask);
@@ -648,12 +648,12 @@ public:
         } else {
             uint32_t cnt_gt = 0;
             uint32_t cnt_eq = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
                 uint32_t index = packed_element_index(p, tid);
                 uint32_t packed_key = p < NUM_REGISTER_KEYS ? register_keys[p]
                     : read_packed_key(packed_keys, p - NUM_REGISTER_KEYS, tid);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t half = 0; half < 2; ++half) {
                     if (index + half < end_vocab_idx) {
                         uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -665,12 +665,12 @@ public:
             EqGtPrefix selection = compute_equal_quota_and_prefix(smem, cnt_gt, cnt_eq, args.topk, warp_idx, lane_idx);
             uint32_t selected_pos = selection.start_pos;
             uint32_t eq_quota = selection.eq_quota;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t p = 0; p < NUM_PACKED_VALUES; ++p) {
                 uint32_t index = packed_element_index(p, tid);
                 uint32_t packed_key = p < NUM_REGISTER_KEYS ? register_keys[p]
                     : read_packed_key(packed_keys, p - NUM_REGISTER_KEYS, tid);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t half = 0; half < 2; ++half) {
                     if (index + half < end_vocab_idx) {
                         uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
@@ -690,14 +690,14 @@ public:
 
         if constexpr (Config::sorted_index) {
             uint32_t keys[NUM_SORT_KEYS];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_SORT_KEYS; ++i) {
                 uint32_t pos = tid * NUM_SORT_KEYS + i;
                 keys[i] = pos < args.topk ? smem.workspace.selected_indices[pos] : 16384u;
             }
             __syncthreads();
             BlockRadixSortT(smem.workspace.radix_sort).Sort(keys, 0, 15);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_SORT_KEYS; ++i) {
                 uint32_t pos = tid * NUM_SORT_KEYS + i;
                 if (pos < args.topk) {

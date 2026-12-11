@@ -4,6 +4,7 @@
 
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_reduce.cuh>
+#include <thrust/functional.h>
 #include <kerutils/device/device.cuh>
 #include <cassert>
 #include <climits>
@@ -50,7 +51,7 @@ __device__ uint64_t best_below(const uint32_t* scores, uint32_t width, uint32_t 
         consider(raw.w, col + 3);
     }
     if (threadIdx.x < width - end) consider(scores[end + threadIdx.x], end + threadIdx.x);
-    best = Reduction(storage).Reduce(best, cub::Max());
+    best = Reduction(storage).Reduce(best, thrust::maximum<uint64_t>());
     if (threadIdx.x == 0) {
         const uint32_t col = uint32_t(best);
         output = (uint64_t(scores[col]) << 32) | col;

@@ -74,7 +74,7 @@ public:
         if (base < end_vocab_idx && base + VALUES_PER_THREAD <= vocab_size)
             return __ldg(reinterpret_cast<const uint4*>(input_values + base));
         uint32_t words[4];
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t word = 0; word < 4; ++word) {
             uint32_t index = base + word * 2;
             uint32_t lo = index < end_vocab_idx && index < vocab_size
@@ -106,22 +106,22 @@ public:
             uint32_t pos = min(vector_index * 8u, (end - 8u) & ~7u);
             uint4 raw = __ldg(reinterpret_cast<const uint4*>(input + pos));
             uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t word : words) {
                 key = max(key, Small::ordered_key(word & 0xffffu));
                 key = max(key, Small::ordered_key(word >> 16));
             }
         }
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t step = GROUP_SIZE / 2; step != 0; step /= 2)
             key = max(key, __shfl_xor_sync(0xffffffffu, key, step));
         if (slot == 0) smem.small.merged[group] = key;
         __syncthreads();
         if (tid < 32) {
             uint32_t key = smem.small.merged[lane];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t n = 2; n <= 32; n *= 2) {
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t d = n / 2; d > 0; d /= 2) {
                     uint32_t other = __shfl_xor_sync(0xffffffffu, key, d);
                     bool low = ((lane & n) == 0) == ((lane & d) == 0);
@@ -149,9 +149,9 @@ public:
                     uint32_t pos = (lane_idx * end_vocab_idx + end_vocab_idx / 2) / 32;
                     uint32_t raw = __ldg(reinterpret_cast<const uint16_t*>(input_values) + pos);
                     uint32_t key = Small::ordered_key(raw);
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t size = 2; size <= 32; size *= 2) {
-                        CUTE_UNROLL
+                        _Pragma("unroll")
                         for (uint32_t step = size / 2; step != 0; step /= 2) {
                             uint32_t other = __shfl_xor_sync(0xffffffffu, key, step);
                             bool low = ((lane_idx & size) == 0) == ((lane_idx & step) == 0);
@@ -167,7 +167,7 @@ public:
             }
         }
         bool have_nan = false;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t tile = warp_idx; tile < SAMPLE_TILES; tile += NUM_WARPS) {
             uint32_t start = (tile * (end_vocab_idx - 256) / (SAMPLE_TILES - 1)) & ~7u;
             uint32_t base = start + lane_idx * 8;
@@ -179,7 +179,7 @@ public:
             }
             uint4 raw = __ldg(reinterpret_cast<const uint4*>(input_values + base));
             uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t word = 0; word < 4; ++word) {
                 uint32_t lo = words[word] & 0xffffu;
                 uint32_t hi = words[word] >> 16;
@@ -190,7 +190,7 @@ public:
         }
 
         Small::clear_histogram(smem.small, tid);
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t p = 0; p < SAMPLE_SIZE / (NUM_THREADS * 2); ++p) {
             uint32_t packed_key = reinterpret_cast<volatile uint32_t*>(smem.candidate_indices)[p * NUM_THREADS + tid];
             Small::count_bucket(smem.small, (packed_key >> 8) & 0xffu, warp_idx, lane_idx);
@@ -202,10 +202,10 @@ public:
         uint32_t high_bucket = smem.small.pivot_bucket;
         uint32_t high_rank = smem.small.rank_in_bucket;
 
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t p = 0; p < SAMPLE_SIZE / (NUM_THREADS * 2); ++p) {
             uint32_t packed_key = reinterpret_cast<volatile uint32_t*>(smem.candidate_indices)[p * NUM_THREADS + tid];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t half = 0; half < 2; ++half) {
                 uint32_t key = (packed_key >> (half * 16)) & 0xffffu;
                 if ((key >> 8) == high_bucket)
@@ -244,26 +244,26 @@ public:
             bool full_round = (round + DEPTH) * VALUES_PER_ROUND <= min(end_vocab_idx, vocab_size);
             uint4 prefetched[DEPTH];
             if (full_round) {
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t stage = 0; stage < DEPTH; ++stage) {
                     uint32_t base = ((round + stage) * NUM_THREADS + tid) * VALUES_PER_THREAD;
                     prefetched[stage] = __ldg(reinterpret_cast<const uint4*>(input_values + base));
                 }
             } else {
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t stage = 0; stage < DEPTH; ++stage) {
                     uint32_t base = ((round + stage) * NUM_THREADS + tid) * VALUES_PER_THREAD;
                     prefetched[stage] = load_values(input_values, base, end_vocab_idx, vocab_size);
                 }
             }
             uint32_t hits_words[(DEPTH + 3) / 4] = {0u};
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t stage = 0; stage < DEPTH; ++stage) {
                 uint32_t base = ((round + stage) * NUM_THREADS + tid) * VALUES_PER_THREAD;
                 uint4 raw = prefetched[stage];
                 uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
                 uint32_t hits = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t word = 0; word < 4; ++word) {
                     uint32_t pair_mask;
                     asm volatile(
@@ -297,7 +297,7 @@ public:
             if (__ballot_sync(0xffffffffu, ballot_word != 0) != 0) {
                 uint32_t pos = reserve_warp(&smem.candidate_count, total_hits, lane_idx);
                 uint32_t base = (round * NUM_THREADS + tid) * VALUES_PER_THREAD;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t word = 0; word < (DEPTH + 3) / 4; ++word) {
                     uint32_t hits_word = hits_words[word];
                     while (hits_word != 0) {
@@ -370,19 +370,19 @@ public:
                 constexpr uint32_t DEPTH = 4;
                 uint32_t rounds = base_round == 0 ? 1u : min(DEPTH, (scan_limit - base_round + VALUES_PER_ROUND - 1u) / VALUES_PER_ROUND);
                 uint4 prefetched[DEPTH];
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t stage = 0; stage < DEPTH; ++stage) {
                     uint32_t base = base_round + stage * VALUES_PER_ROUND + tid * VALUES_PER_THREAD;
                     prefetched[stage] = stage < rounds ? load_values(input_values, base, end_vocab_idx, vocab_size)
                                                       : make_uint4(0,0,0,0);
                 }
                 uint32_t hits = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t stage = 0; stage < DEPTH; ++stage) {
                     uint4 raw = prefetched[stage];
                     uint32_t words[4] = {raw.x, raw.y, raw.z, raw.w};
                     uint32_t stage_hits = 0;
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t word = 0; word < 4; ++word) {
                         uint32_t pair_mask;
                         asm volatile("{\n.reg .pred p0, p1;\n.reg .b32 b0, b1;\n"
@@ -530,13 +530,13 @@ public:
         uint32_t flags = 0, high_count = 0;
         constexpr uint32_t BINS = REUSE_PIVOT_MARGIN ? WINDOW_BINS : 256u;
         if constexpr (REUSE_PIVOT_MARGIN != 0) {
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = lane; j < BINS; j += 32)
                 smem.small.workspace.histogram[warp][j] = 0;
             __syncthreads();
         } else
             Small::clear_histogram(smem.small, tid);
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             uint32_t pos = i * NUM_THREADS + tid;
             uint32_t key = 0;
@@ -565,7 +565,7 @@ public:
         __syncthreads();
         flags = 0;
         high_count = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t w = 0; w < NUM_WARPS; ++w) {
             uint32_t value = smem.small.warp_counts[w];
             flags |= value & 255u;
@@ -578,7 +578,7 @@ public:
             if constexpr (REUSE_PIVOT_MARGIN != 0) {
                 if (tid < BINS) {
                     uint32_t sum = 0;
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t w = 0; w < NUM_WARPS; ++w)
                         sum += smem.small.workspace.histogram[w][tid];
                     smem.small.merged[tid] = sum;
@@ -587,13 +587,13 @@ public:
                 if (warp == 0) {
                     constexpr uint32_t BINS_PER_LANE = BINS / 32;
                     uint32_t counts[BINS_PER_LANE], sum = 0;
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t j = 0; j < BINS_PER_LANE; ++j) {
                         counts[j] = smem.small.merged[lane * BINS_PER_LANE + j];
                         sum += counts[j];
                     }
                     uint32_t suffix = high_count + warp_level_exclusive_suffix_sum(sum);
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (int j = BINS_PER_LANE - 1; j >= 0; --j) {
                         if (suffix < topk && topk <= suffix + counts[j])
                             smem.small.pivot_bucket = lane * BINS_PER_LANE + j;
@@ -607,7 +607,7 @@ public:
             pivot = lower_bound + smem.small.pivot_bucket;
         } else {
             Small::clear_histogram(smem.small, tid);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < kItems; ++i)
                 if (i * NUM_THREADS + tid < count)
                     Small::count_bucket(smem.small, keys[i] >> 8, warp, lane);
@@ -615,7 +615,7 @@ public:
             Small::template merge_and_find_pivot<true>(smem.small, topk, tid, lane);
             uint32_t high = smem.small.pivot_bucket;
             uint32_t rank = smem.small.rank_in_bucket;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < kItems; ++i)
                 if (i * NUM_THREADS + tid < count && (keys[i] >> 8) == high)
                     atomicAdd(smem.small.workspace.histogram[warp] + (keys[i] & 255u), 1u);
@@ -625,7 +625,7 @@ public:
         }
         exact_pivot = pivot;
         uint32_t gt = 0, eq = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             bool valid = i * NUM_THREADS + tid < count;
             gt += valid && keys[i] > pivot;
@@ -634,7 +634,7 @@ public:
         auto selection = Small::compute_equal_quota_and_prefix(smem.small, gt, eq, topk, warp, lane);
         uint32_t out = selection.start_pos;
         uint32_t quota = selection.eq_quota;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             uint32_t pos = i * NUM_THREADS + tid;
             bool take_equal = pos < count && keys[i] == pivot && quota != 0;
@@ -660,7 +660,7 @@ public:
         const uint32_t count = smem.candidate_count;
         const uint32_t first_key = Small::ordered_key(candidate_raw[0]);
         uint32_t keys[kItems], flags = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             uint32_t pos = i * NUM_THREADS + tid, key = 0;
             if (pos < count) {
@@ -676,7 +676,7 @@ public:
         if (lane == 0) smem.small.warp_counts[warp] = warp_flags;
         __syncthreads();
         flags = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t w = 0; w < NUM_WARPS; ++w) flags |= smem.small.warp_counts[w];
         if (flags & 1u) return false;
         if (!(flags & 4u)) {
@@ -689,17 +689,17 @@ public:
         if (!(flags & 2u)) {
             for (uint32_t bin = tid; bin < 256; bin += NUM_THREADS) smem.small.merged[bin] = 0;
             __syncthreads();
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < kItems; ++i)
                 if (i * NUM_THREADS + tid < count)
                     atomicAdd(smem.small.merged + (keys[i] - lower_bound), 1u);
             __syncthreads();
             if (tid < 32) {
                 uint32_t counts[8], total = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t j = 0; j < 8; ++j) { counts[j] = smem.small.merged[lane * 8 + j]; total += counts[j]; }
                 uint32_t suffix = warp_level_exclusive_suffix_sum(total);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (int32_t j = 7; j >= 0; --j) {
                     if (suffix < topk && topk <= suffix + counts[j]) smem.small.pivot_bucket = lane * 8 + j;
                     suffix += counts[j];
@@ -709,13 +709,13 @@ public:
             pivot = lower_bound + smem.small.pivot_bucket;
         } else {
             Small::clear_histogram(smem.small, tid);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < kItems; ++i)
                 if (i * NUM_THREADS + tid < count) Small::count_bucket(smem.small, keys[i] >> 8, warp, lane);
             __syncthreads();
             Small::template merge_and_find_pivot<true>(smem.small, topk, tid, lane);
             uint32_t high = smem.small.pivot_bucket, rank = smem.small.rank_in_bucket;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < kItems; ++i)
                 if (i * NUM_THREADS + tid < count && (keys[i] >> 8) == high)
                     atomicAdd(smem.small.workspace.histogram[warp] + (keys[i] & 255u), 1u);
@@ -724,7 +724,7 @@ public:
             pivot = (high << 8) | smem.small.pivot_bucket;
         }
         uint32_t gt = 0, eq = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             bool valid = i * NUM_THREADS + tid < count;
             gt += valid && keys[i] > pivot;
@@ -732,7 +732,7 @@ public:
         }
         auto selection = Small::compute_equal_quota_and_prefix(smem.small, gt, eq, topk, warp, lane);
         uint32_t out = selection.start_pos, quota = selection.eq_quota;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < kItems; ++i) {
             uint32_t pos = i * NUM_THREADS + tid;
             bool take_equal = pos < count && keys[i] == pivot && quota != 0;
@@ -769,7 +769,7 @@ public:
         }
 
         const ValueT *input_values = reinterpret_cast<const ValueT*>(args.input) + (uint64_t)batch_idx * args.stride_input_batch;
-        extern __shared__ CUTE_ALIGNAS(16) char split_filter_wksp_buf[];
+        extern __shared__ __align__(16) char split_filter_wksp_buf[];
         SharedMemoryPlan &smem = *reinterpret_cast<SharedMemoryPlan*>(split_filter_wksp_buf);
         uint32_t rank = retry_rank ? retry_rank : split_sample_rank(args.topk, end_vocab_idx);
         uint32_t threshold = sample_threshold(input_values, end_vocab_idx, rank, smem);
@@ -822,7 +822,7 @@ public:
     bool has_spread_for_exact(const ValueT *input, uint32_t end) {
         uint32_t low = 0xffffu, high = 0u;
         bool finite = true;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < SAMPLES; ++i) {
             uint32_t raw = __ldg(reinterpret_cast<const uint16_t*>(input) + i * (end - 1) / (SAMPLES - 1));
             uint32_t exponent = raw & 0x7f80u;
@@ -916,7 +916,7 @@ public:
             }
         }
 
-        extern __shared__ CUTE_ALIGNAS(16) char sampled_long_wksp_buf[];
+        extern __shared__ __align__(16) char sampled_long_wksp_buf[];
         SharedMemoryPlan &smem = reinterpret_cast<SplitSharedMemoryPlan*>(sampled_long_wksp_buf)->base;
         uint16_t *candidate_raw = reinterpret_cast<SplitSharedMemoryPlan*>(sampled_long_wksp_buf)->candidate_raw;
         bool use_candidates = false;
@@ -938,7 +938,7 @@ public:
             }
             if (tid == 0) {
                 uint32_t count = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t split = 0; split < args.ppu_split_count; ++split) {
                     smem.small.merged[PPU_TOPK_SPLIT_COUNT + split] = count;
                     count += smem.small.merged[split];
@@ -956,7 +956,7 @@ public:
                 }
             }
             if (use_candidates) {
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t split = tid / 32; split < args.ppu_split_count; split += NUM_WARPS) {
                     uint32_t count = smem.small.merged[split];
                     uint32_t prefix = smem.small.merged[PPU_TOPK_SPLIT_COUNT + split];
@@ -1161,7 +1161,7 @@ public:
                     uint32_t span = exact_pivot + 1u - candidate_lower_bound;
                     uint32_t extra = smem.candidate_count - args.topk;
                     uint32_t budget = ((CANDIDATE_CAPACITY - args.topk) / 2u) * span;
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t step = REUSE_PIVOT_MARGIN / 2u; step != 0; step /= 2u) {
                         if (extra * margin > budget)
                             margin = step;
@@ -1176,7 +1176,7 @@ public:
         }
         if constexpr (Config::sorted_index) {
             uint32_t keys[NUM_SORT_KEYS];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_SORT_KEYS; ++i) {
                 uint32_t pos = tid * NUM_SORT_KEYS + i;
                 keys[i] = pos < args.topk ? smem.small.workspace.selected_indices[pos] : MAX_VOCAB_SIZE;
@@ -1184,7 +1184,7 @@ public:
             __syncthreads();
             BlockRadixSortT(smem.small.workspace.radix_sort).Sort(keys, 0, 24);
             __syncthreads();
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_SORT_KEYS; ++i)
                 smem.small.workspace.selected_indices[tid * NUM_SORT_KEYS + i] = keys[i];
             __syncthreads();

@@ -2,34 +2,38 @@
 
 #include <cstdint>
 #include <type_traits>
+#include "kerutils/common/common.h"
 
-#include <cute/arch/util.hpp>
 
 namespace kerutils {
 
-CUTE_DEVICE bool elect_one() {
+__device__ __forceinline__ uint32_t shared_address(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ bool elect_one() {
     return (threadIdx.x % warpSize) == (__ffs(__activemask()) - 1);
 }
 
-CUTE_DEVICE
+__device__ __forceinline__
 void trap() {
     asm volatile("ppu.trap;\n");
 }
 
-CUTE_DEVICE
+__device__ __forceinline__
 void st_shared(void* ptr, __int128_t val) {
-    asm volatile("ppu.st.shared.b128 [%0], %1;" :: "r"(cute::cast_smem_ptr_to_uint(ptr)), "q"(val));
+    asm volatile("ppu.st.shared.b128 [%0], %1;" :: "r"(ku::shared_address(ptr)), "q"(val));
 }
 
-CUTE_DEVICE
+__device__ __forceinline__
 void st_shared(void* ptr, float4 val) {
     st_shared(ptr, *(__int128_t*)&val);
 }
 
-CUTE_DEVICE
+__device__ __forceinline__
 __int128_t ld_shared(const void* ptr) {
     __int128_t val;
-    asm volatile("ppu.ld.shared.b128 %0, [%1];" : "=q"(val) : "r"(cute::cast_smem_ptr_to_uint(ptr)));
+    asm volatile("ppu.ld.shared.b128 %0, [%1];" : "=q"(val) : "r"(ku::shared_address(ptr)));
     return val;
 }
 
