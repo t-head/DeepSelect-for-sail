@@ -44,7 +44,11 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         const int64_t row_words = PIVOT_STATE_WORDS + PIVOT_WORDS_PER_K * k +
                                   pivot_mask_stride(width, batch, k);
         const int64_t words = batch * row_words;
-        if (words <= PIVOT_WORKSPACE_LIMIT_WORDS) return {SamplerRoute::pivot, words};
+        if (words <= PIVOT_WORKSPACE_LIMIT_WORDS) {
+            const bool streaming_retry = policy.target == PpuTarget::Ppu15 && !args.sorted_value &&
+                width == 129280 && k == 1024 && (batch == 512 || batch == 1024);
+            return {streaming_retry ? SamplerRoute::pivot_streaming_retry : SamplerRoute::pivot, words};
+        }
     }
 
     return {};
@@ -65,6 +69,9 @@ void plan_sampler_kernels(KernelSequence& sequence, SamplerRoute route, const To
             return;
         case SamplerRoute::pivot:
             plan_row_split_pivot<Index>(sequence, args);
+            return;
+        case SamplerRoute::pivot_streaming_retry:
+            plan_row_split_pivot<Index>(sequence, args, true);
             return;
         case SamplerRoute::none:
             throw std::invalid_argument("missing sampler launch route");
