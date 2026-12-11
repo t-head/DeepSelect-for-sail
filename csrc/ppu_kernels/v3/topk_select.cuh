@@ -34,10 +34,10 @@ public:
         uint32_t batch_idx = blockIdx.x;
         uint32_t end_vocab_idx = args.end_ptr == nullptr ? args.vocab_size : __ldg(args.end_ptr + batch_idx);
 
-        extern __shared__ CUTE_ALIGNAS(1024) char wksp_buf[];
+        extern __shared__ __align__(1024) char wksp_buf[];
         SharedMemoryPlan &smem = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
 
-        uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
+        uint32_t warp_idx = __shfl_sync(0xffffffffu, threadIdx.x / 32, 0);
         uint32_t lane_idx = threadIdx.x % 32;
 
         if (end_vocab_idx <= args.topk) {
@@ -117,7 +117,7 @@ __global__ void topk_copy_kernel(__grid_constant__ const TopkSelectArgs args) {
             constexpr uint32_t WIDTH = 16 / sizeof(OutIdxT);
             for (uint32_t base = threadIdx.x * WIDTH; base < args.topk; base += THREADS * WIDTH) {
                 OutIdxT indices[WIDTH];
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t i = 0; i < WIDTH; ++i)
                     indices[i] = base + i < end_vocab_idx ? (OutIdxT)(base + i) + output_idx_offset : (OutIdxT)args.idx_oob_fill_value;
                 if (base + WIDTH <= args.topk) {
@@ -128,7 +128,7 @@ __global__ void topk_copy_kernel(__grid_constant__ const TopkSelectArgs args) {
                         *reinterpret_cast<ulonglong2*>(result_indices + base) = make_ulonglong2(
                             (unsigned long long)indices[0], (unsigned long long)indices[1]);
                 } else {
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t i = 0; i < WIDTH; ++i)
                         if (base + i < args.topk)
                             result_indices[base + i] = indices[i];

@@ -9,7 +9,6 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent
 CSRC = ROOT / "csrc"
-ACTLIZE = CSRC / "3rdparty/actlize"
 
 
 def build_options():
@@ -37,7 +36,7 @@ def build_options():
             ])
         else:
             fp32.append((source, ".o", []))
-    includes = [CSRC, ACTLIZE / "include", CSRC / "3rdparty/kerutils/include", sdk / "include"]
+    includes = [CSRC, CSRC / "3rdparty/kerutils/include", sdk / "include"]
     host_includes = [*includes, *include_paths(device_type="cuda")]
     host_flags = ["-O3", "-std=c++20", "-Wno-deprecated-declarations"]
     device_flags = [
@@ -64,12 +63,6 @@ def build_options():
     return {"ext_modules": [ext], "cmdclass": {"build_ext": build_ext}}
 
 
-if not (ACTLIZE / "include/cutlass/cutlass.h").is_file():
-    raise RuntimeError(
-        "Build from a Git checkout with ACTLIZE initialized via "
-        "'git submodule update --init --recursive'."
-    )
-
 setup(
     name="deep_select",
     version=run_path(str(ROOT / "deep_select/__version__.py"))["__version__"],
@@ -78,7 +71,6 @@ setup(
     long_description_content_type="text/markdown",
     license_files=[
         "LICENSE",
-        "csrc/3rdparty/actlize/LICENSE.txt",
         "third_party/sglang/LICENSE-SGLang",
     ],
     install_requires=["torch>=2.9"],

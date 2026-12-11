@@ -122,7 +122,7 @@ void launch_sampled(const TopkSelectArgs &args, const int32_t *pages, uint64_t s
 __device__ __forceinline__ uint32_t candidate_mask(uint4 values, uint32_t lower_pair) {
     const uint32_t words[4] = {values.x, values.y, values.z, values.w};
     uint32_t hits = 0;
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t w = 0; w < 4; ++w) {
         uint32_t pair;
         asm("{.reg .pred p,q; .reg .b32 a,b; ppu.setp.geu.bf16x2 p|q, %1,%2;"
@@ -153,7 +153,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     if (n <= 2048) return FittedRagged<PagedConfig, Threads, 2048, true>::topk_select_kernel_devfunc(args, row, map);
     if (n <= 4096) return FittedRagged<PagedConfig, Threads, 4096, true>::topk_select_kernel_devfunc(args, row, map);
 
-    extern __shared__ CUTE_ALIGNAS(16) char scratch[];
+    extern __shared__ __align__(16) char scratch[];
     auto &smem = *reinterpret_cast<typename Short::SharedMemoryPlan*>(scratch);
     auto *packed = reinterpret_cast<uint32_t*>(scratch);
     __shared__ uint32_t hist[bins], count, above, estimates[Threads / 32], pivot;
@@ -161,9 +161,9 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     if (!t) { count = 0; above = 0; }
 
     uint32_t sample = Short::ordered_key(__ldg(scores + t * n / Threads));
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t size = 2; size <= 32; size *= 2) {
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t step = size / 2; step; step /= 2) {
             const uint32_t peer = __shfl_xor_sync(0xffffffffu, sample, step);
             sample = bool(lane & step) == bool(lane & size) ? min(peer, sample) : max(peer, sample);
@@ -174,7 +174,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     __syncthreads();
     if (!t) {
         uint32_t sum = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t w = 0; w < Threads / 32; ++w) sum += estimates[w];
         pivot = sum / (Threads / 32);
     }
@@ -182,7 +182,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     const uint32_t lower = pivot;
     const uint32_t raw = lower < 0x8000u ? (~lower & 0xffffu) : (lower ^ 0x8000u);
     uint32_t masks[mask_words] = {}, hits = 0;
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t i = 0; i < rounds; ++i) {
         const uint32_t base = (i * Threads + t) * 8;
         if (base < n) {
@@ -191,7 +191,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
             masks[i / 4] |= mask << (8 * (i % 4));
         }
     }
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t j = 0; j < mask_words; ++j) hits += __popc(masks[j]);
     uint32_t offset = Sampler::reserve_warp(&count, hits, lane);
     __syncthreads();
@@ -199,7 +199,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
 
     bool has_nan = false;
     uint32_t high = 0;
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t j = 0; j < mask_words; ++j) {
         for (uint32_t m = masks[j]; m; m &= m - 1) {
             const uint32_t bit = __ffs(m) - 1, index = ((4 * j + bit / 8) * Threads + t) * 8 + bit % 8;
@@ -219,13 +219,13 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     if (above >= k) return Short::topk_select_kernel_devfunc(args, row, map);
     if (t < 32) {
         uint32_t counts[bins_per_lane], sum = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < bins_per_lane; ++i) {
             counts[i] = hist[lane * bins_per_lane + i];
             sum += counts[i];
         }
         sum = above + warp_level_exclusive_suffix_sum(sum);
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (int i = bins_per_lane - 1; i >= 0; --i) {
             if (sum < k && sum + counts[i] >= k) pivot = lower + lane * bins_per_lane + i;
             sum += counts[i];
@@ -234,7 +234,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     __syncthreads();
     const uint32_t threshold = pivot, total = count;
     uint32_t greater = 0, equal = 0, entries[capacity / Threads];
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t i = 0; i < capacity / Threads; ++i) {
         const uint32_t pos = t + i * Threads;
         entries[i] = pos < total ? packed[pos] : 0;
@@ -244,7 +244,7 @@ __global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
     // The prefix workspace can overlap the candidate list once every lane has loaded its entries.
     if constexpr (sizeof(smem.workspace) < capacity * sizeof(uint32_t)) __syncthreads();
     auto selected = Short::compute_equal_quota_and_prefix(smem, greater, equal, k, warp, lane);
-    CUTE_UNROLL
+    _Pragma("unroll")
     for (uint32_t i = 0; i < capacity / Threads; ++i) {
         const uint32_t key = entries[i] >> 16;
         bool take_equal = t + i * Threads < total && key == threshold && selected.eq_quota;

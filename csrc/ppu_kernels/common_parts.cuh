@@ -1,12 +1,10 @@
 #pragma once
 
 #include <cub/block/block_radix_sort.cuh>
-#include <cute/container/alignment.hpp>
-#include <cute/numeric/math.hpp>
+#include <algorithm>
 #include <type_traits>
 #include <cassert>
 #include <cstddef>
-#include <cutlass/cutlass.h>
 #include <kerutils/kerutils.cuh>
 
 #include "structs.h"
@@ -18,17 +16,17 @@ struct transac_bar_t {
     uint64_t state;
 
     __device__ __forceinline__ void init(uint32_t count) {
-        uint32_t addr = cute::cast_smem_ptr_to_uint(&state);
+        uint32_t addr = ku::shared_address(&state);
         asm volatile("ppu.mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(count) : "memory");
     }
 
     __device__ __forceinline__ void arrive() {
-        uint32_t addr = cute::cast_smem_ptr_to_uint(&state);
+        uint32_t addr = ku::shared_address(&state);
         asm volatile("ppu.cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(addr) : "memory");
     }
 
     __device__ __forceinline__ void wait(uint32_t phase) const {
-        uint32_t addr = cute::cast_smem_ptr_to_uint(&state);
+        uint32_t addr = ku::shared_address(&state);
         asm volatile(
             "{\n"
             ".reg .pred done;\n"
@@ -53,7 +51,7 @@ __device__ __forceinline__
 void ld_shared(ValueT res[NUM_VALUES], const ValueT* ptr) {
     constexpr uint32_t NUM_BYTES_TO_LOAD = NUM_VALUES * sizeof(ValueT);
     static_assert(NUM_BYTES_TO_LOAD == 16 || NUM_BYTES_TO_LOAD == 8 || NUM_BYTES_TO_LOAD == 4 || NUM_BYTES_TO_LOAD == 2);
-    uint32_t addr = cute::cast_smem_ptr_to_uint(ptr);
+    uint32_t addr = ku::shared_address(ptr);
     if constexpr (NUM_BYTES_TO_LOAD == 16) {
         *(__int128_t*)res = ku::ld_shared(ptr);
     } else if constexpr (NUM_BYTES_TO_LOAD == 8) {
@@ -136,7 +134,7 @@ struct EpilogueRunner {
             #pragma unroll 2
             for (uint32_t i = threadIdx.x * NUM_OUTPUT_IDXS_PER_STORE; i < args.topk; i += NUM_THREADS * NUM_OUTPUT_IDXS_PER_STORE) {
                 OutIdxT out[NUM_OUTPUT_IDXS_PER_STORE];
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t j = 0; j < NUM_OUTPUT_IDXS_PER_STORE; ++j)
                     out[j] = i+j < end_vocab_idx ? (OutIdxT)(i+j) + output_idx_offset : args.idx_oob_fill_value;
                 STORE_TO_GMEM(result_indices + i, out);
@@ -148,27 +146,27 @@ struct EpilogueRunner {
                     if (i < end_vocab_idx) {
                         LOAD_FROM_GMEM(input_values + i, values);
                     }
-                    CUTE_UNROLL
+                    _Pragma("unroll")
                     for (uint32_t j = 0; j < NUM_VALUES_PER_LOAD_STORE; ++j)
                         values[j] = i+j < end_vocab_idx ? values[j] : oob_fill_value;
                     STORE_TO_GMEM(result_values + i, values);
                 }
             }
         } else {
-            constexpr uint32_t NUM_OUTPUT_IDX_PER_ROUND = cute::min(NUM_BYTES_PER_SMEM_STORE / sizeof(uint32_t), NUM_BYTES_PER_GMEM_STORE / sizeof(OutIdxT));
+            constexpr uint32_t NUM_OUTPUT_IDX_PER_ROUND = std::min(NUM_BYTES_PER_SMEM_STORE / sizeof(uint32_t), NUM_BYTES_PER_GMEM_STORE / sizeof(OutIdxT));
             #pragma unroll 2
             for (uint32_t i = threadIdx.x * NUM_OUTPUT_IDX_PER_ROUND; i < args.topk; i += NUM_THREADS * NUM_OUTPUT_IDX_PER_ROUND) {
                 uint32_t indices_u32[NUM_OUTPUT_IDX_PER_ROUND];
                 OutIdxT out[NUM_OUTPUT_IDX_PER_ROUND];
                 ld_shared<NUM_OUTPUT_IDX_PER_ROUND>(indices_u32, smem_index_buf + i);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t j = 0; j < NUM_OUTPUT_IDX_PER_ROUND; ++j)
                     out[j] = (OutIdxT)indices_u32[j] + output_idx_offset;
                 st_global<NUM_OUTPUT_IDX_PER_ROUND>(result_indices + i, out);
             }
 
             if constexpr (Config::return_value) {
-                constexpr uint32_t NUM_VALUES_PER_ROUND = cute::min(NUM_BYTES_PER_SMEM_STORE, NUM_BYTES_PER_GMEM_STORE) / sizeof(ValueT);
+                constexpr uint32_t NUM_VALUES_PER_ROUND = std::min(NUM_BYTES_PER_SMEM_STORE, NUM_BYTES_PER_GMEM_STORE) / sizeof(ValueT);
                 #pragma unroll 2
                 for (uint32_t i = threadIdx.x * NUM_VALUES_PER_ROUND; i < args.topk; i += NUM_THREADS * NUM_VALUES_PER_ROUND) {
                     uint16_t values[NUM_VALUES_PER_ROUND];
@@ -192,7 +190,7 @@ struct EpilogueRunner {
             int64_t offset = args.output_idx_offset ? int64_t(args.output_idx_offset[batch_idx]) : 0;
             constexpr uint32_t ITEMS = MAX_TOPK / NUM_THREADS;
             uint32_t keys[ITEMS], positions[ITEMS];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < ITEMS; ++j) {
                 uint32_t i = threadIdx.x * ITEMS + j;
                 keys[j] = i < count ? key_from_bits(raw_values[i]) : 0;
@@ -201,7 +199,7 @@ struct EpilogueRunner {
             }
             __syncthreads();
             BlockRadixSortT(sort_temp_storage).SortDescending(keys, positions);
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < ITEMS; ++j) {
                 uint32_t i = threadIdx.x * ITEMS + j;
                 if (i < args.topk) {
@@ -346,21 +344,21 @@ public:
     }
 
     struct SharedMemoryPlanBase {
-        CUTE_ALIGNAS(1024) uint64_t surviving_topk_pairs[2][MAX_TOPK];
+        __align__(1024) uint64_t surviving_topk_pairs[2][MAX_TOPK];
         // The epilogue starts after every issued load and scan reader has completed.
         union {
             struct {
-                CUTE_ALIGNAS(1024) uint64_t incoming_topk_pairs[NUM_EXTRA_SLOTS];
-                CUTE_ALIGNAS(1024) LoadValueT aiu_load_buf[NUM_LOAD_BUFS][NUM_ELEMS_PER_ROUND];
+                __align__(1024) uint64_t incoming_topk_pairs[NUM_EXTRA_SLOTS];
+                __align__(1024) LoadValueT aiu_load_buf[NUM_LOAD_BUFS][NUM_ELEMS_PER_ROUND];
             };
-            CUTE_ALIGNAS(1024) uint32_t window_delta_storage[MAX_VOCAB_SIZE / NUM_ELEMS_PER_SEG];
+            __align__(1024) uint32_t window_delta_storage[MAX_VOCAB_SIZE / NUM_ELEMS_PER_SEG];
         };
-        CUTE_ALIGNAS(8) LoadBarrierT aiu_load_full_bar[NUM_LOAD_BUFS];
-        CUTE_ALIGNAS(8) LoadBarrierT init_full_bar[NUM_INIT_ROUNDS_MAX];
+        __align__(8) LoadBarrierT aiu_load_full_bar[NUM_LOAD_BUFS];
+        __align__(8) LoadBarrierT init_full_bar[NUM_INIT_ROUNDS_MAX];
         uint32_t warp_cnt[NUM_WARPS];
         uint32_t reconstruct_pivot_bucket;
         uint32_t reconstruct_num_should_select;
-        CUTE_ALIGNAS(16) uint32_t reconstruct_bucket_counter[2][NUM_RECONSTRUCT_BUCKET_SLOTS];
+        __align__(16) uint32_t reconstruct_bucket_counter[2][NUM_RECONSTRUCT_BUCKET_SLOTS];
         uint32_t whole_bucket;
     };
 
@@ -431,7 +429,7 @@ public:
         uint32_t unit_swizzle_mask,
         uint32_t first_128b_unit_in_slice = 0
     ) {
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t u = 0; u < NUM_128b; ++u) {
             ld_shared<NUM_ELEMS_PER_128b>(
                 dst + u * NUM_ELEMS_PER_128b,
@@ -452,19 +450,19 @@ public:
         ld_shared<4>(counts + 4, bucket_ptr + 4);
 
         uint32_t local_sum = 0;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t j = 0; j < 8; ++j)
             local_sum += counts[j];
 
         uint32_t suffix_count[9];
         suffix_count[8] = warp_level_exclusive_suffix_sum(local_sum);
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (int32_t j = 7; j >= 0; --j)
             suffix_count[j] = suffix_count[j + 1] + counts[j];
 
         if (suffix_count[8] < topk && topk <= suffix_count[0]) {
             uint32_t j = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t k = 1; k < 8; ++k)
                 j += (uint32_t)(suffix_count[k] >= topk);
 
@@ -505,7 +503,7 @@ public:
     static __device__ __forceinline__
     void init_shared_memory(SharedMemoryPlanBase &smem, uint32_t warp_idx, uint64_t placeholder = PLACEHOLDER_PAIR) {
         static_assert((2 * MAX_TOPK) % NUM_THREADS == 0);
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < MAX_TOPK / NUM_THREADS; ++i) {
             smem.surviving_topk_pairs[0][i * NUM_THREADS + threadIdx.x] = placeholder;
             smem.surviving_topk_pairs[1][i * NUM_THREADS + threadIdx.x] = placeholder;
@@ -514,11 +512,11 @@ public:
         clear_reconstruct_histograms(smem, threadIdx.x);
 
         if (warp_idx == 0 && ku::elect_one()) {
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_LOAD_BUFS; ++i) {
                 smem.aiu_load_full_bar[i].init(NUM_LOAD_ARRIVALS);
             }
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_INIT_ROUNDS_MAX; ++i) {
                 smem.init_full_bar[i].init(NUM_LOAD_ARRIVALS);
             }
@@ -553,7 +551,7 @@ public:
         transac_bar_t &bar = *bar_ptr;
         auto copy_one_seg = [&](uint32_t dst_seg_idx, uint32_t global_seg_idx) {
             static_assert(sizeof(ValueT) == 2);
-            uint32_t dst = cute::cast_smem_ptr_to_uint(dst_base + dst_seg_idx * NUM_ELEMS_PER_SEG);
+            uint32_t dst = ku::shared_address(dst_base + dst_seg_idx * NUM_ELEMS_PER_SEG);
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
             const auto* row = static_cast<const char*>(tensor_map.input) + uint64_t(batch_idx) * tensor_map.stride_input_batch_bytes;
             // On Zhenwu 810E, linear addressing is faster in BF16 TopK benchmarks despite more TSM bank conflicts for now.
@@ -580,7 +578,7 @@ public:
         if (IS_INIT && num_perm_segs == 0) {
             uint32_t num_global_segs = ku::ceil_div(end_vocab_idx, (uint32_t)NUM_ELEMS_PER_SEG);
             uint32_t num_segs_issued = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t k = 0; k < NUM_SEGS_PER_ISSUE_WARP; k++) {
                 uint32_t local_seg_idx = warp_idx + k * NUM_ISSUE_WARPS;
                 uint32_t global_seg_idx = round_idx * NUM_SEGS_PER_ROUND + local_seg_idx;
@@ -595,7 +593,7 @@ public:
             if constexpr (HAVE_TAIL) {
                 uint32_t num_tail_aiu_segs = ku::ceil_div(end_vocab_idx - num_perm_elems, (uint32_t)NUM_ELEMS_PER_SEG);
                 uint32_t num_real_tail_segs_issued = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t i = 0; i < NUM_TAIL_SEGS_PER_ISSUE_WARP; i++) {
                     uint32_t cur_seg_idx = warp_idx + i * NUM_ISSUE_WARPS;
                     if (cur_seg_idx < num_tail_aiu_segs) {
@@ -605,7 +603,7 @@ public:
                 }
             } else {
             }
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = NUM_TAIL_SEGS_PER_ISSUE_WARP; i < NUM_SEGS_PER_ISSUE_WARP; i++) {
                 uint32_t cur_global_seg_idx = next_aiu_permuted_segment;
                 uint32_t local_seg_idx = warp_idx + i * NUM_ISSUE_WARPS;
@@ -690,7 +688,7 @@ public:
             __syncthreads();
         }
 
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = threadIdx.x; i < MAX_TOPK; i += NUM_THREADS) {
             uint64_t pair = smem.surviving_topk_pairs[survivor_buf_idx][i];
             uint32_t idx = (uint32_t)pair;
@@ -782,7 +780,7 @@ public:
     template<uint32_t N, uint32_t NUM_PACKED_VALUES_ALIGNMENT = 1>
     static __device__ __forceinline__
     void histogram_radix_msb(uint32_t *bucket_counter, const ppu_bfloat162 (&packed_values)[N], uint32_t num_packed_values) {
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < N; i++) {
             if (i % NUM_PACKED_VALUES_ALIGNMENT == 0 && i == num_packed_values) break;
             uint32_t raw = bf16x2_to_u32(packed_values[i]);
@@ -805,7 +803,7 @@ public:
         bool bucket_negative = pivot_hi8 < 0x80;
         uint32_t orig_pivot_hi8 = bucket_negative ? 0xFF - pivot_hi8 : pivot_hi8 - 0x80;
         uint32_t low_byte_xor = bucket_negative ? 0xFFFFFFFFu : 0u;
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < N; i++) {
             if (i % NUM_PACKED_VALUES_ALIGNMENT == 0 && i == num_packed_values) break;
             uint32_t raw = bf16x2_to_u32(packed_values[i]);
@@ -824,7 +822,7 @@ public:
         ppu_bfloat162 gt_accum = {0.0f, 0.0f};
         ppu_bfloat162 eq_accum = {0.0f, 0.0f};
         ppu_bfloat162 nan_accum = {0.0f, 0.0f};
-        CUTE_UNROLL
+        _Pragma("unroll")
         for (uint32_t i = 0; i < N; i++) {
             if (i % NUM_PACKED_VALUES_ALIGNMENT == 0 && i == num_packed_values) break;
             uint32_t raw = bf16x2_to_u32(values[i]);
@@ -1005,14 +1003,14 @@ public:
                     issue_aiu_copy.template operator()<true, false>(0);
                 }
 
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t i = 1; i < NUM_INIT_ROUNDS_MAX; i++) {
                     if (i < num_init_rounds) {
                         issue_aiu_copy.template operator()<true, false>(i);
                     }
                 }
 
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t i = 0; i < AIU_PREFETCH_DEPTH; i++) {
                     if (i < num_main_rounds) {
                         issue_aiu_copy_for_main_rounds(i);
@@ -1034,7 +1032,7 @@ public:
             uint32_t tail_padding_elems = num_local_tail_elems_padded - num_local_tail_elems;
             uint32_t num_real_init_elems = num_elems_in_init_window_padded - tail_padding_elems;
 
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t i = 0; i < NUM_INIT_ROUNDS_MAX; i++) {
                 if (i == num_init_rounds) break;
                 smem.init_full_bar[i].wait(0);
@@ -1048,7 +1046,7 @@ public:
                 }
                 ppu_bfloat162 my_values[4 * NUM_128b_PER_THREAD_PER_ROUND];
                 uint32_t num_my_values = 0;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t k = 0; k < NUM_128b_PER_THREAD_PER_ROUND; ++k) {
                     uint32_t pos = threadIdx.x + (i * NUM_128b_PER_THREAD_PER_ROUND + k) * NUM_THREADS;
                     if (pos < num_128b_in_init_window_padded) {
@@ -1060,7 +1058,7 @@ public:
             }
 
             ppu_bfloat162 init_values[NUM_UINT32_IN_INIT_WINDOW_PER_THREAD];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t j = 0; j < NUM_128b_INIT_PER_THREAD; ++j) {
                 if (j * NUM_ELEMS_PER_128b == num_my_elems) break;
                 uint32_t u0 = my_elem_start_idx / NUM_ELEMS_PER_128b + j;
@@ -1077,12 +1075,12 @@ public:
             have_nan |= cnt_nan != 0;
 
             {
-                uint32_t smem_base = cute::cast_smem_ptr_to_uint(smem.surviving_topk_pairs[0]);
+                uint32_t smem_base = ku::shared_address(smem.surviving_topk_pairs[0]);
                 uint32_t out_ptr = smem_base + start_pos_in_collector * (uint32_t)sizeof(uint64_t);
                 uint32_t s0 = (max(my_elem_start_idx, num_local_tail_elems_padded) - num_local_tail_elems_padded) / NUM_ELEMS_PER_SEG;
                 uint32_t perm_state = Base::get_permuted_seg_idx(s0, perm_len, perm_mul);
                 float unit_base_f = 0.0f;
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t i = 0; i < NUM_UINT32_IN_INIT_WINDOW_PER_THREAD; i++) {
                     // The extra condition permits four-way unrolling.
                     if (i % 4 == 0 && i*2 == num_my_elems) break;
@@ -1138,7 +1136,7 @@ public:
             };
 
             ppu_bfloat162 values[NUM_UINT32_RECONSTRUCT_PER_THREAD];
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t m = 0; m < NUM_UINT32_RECONSTRUCT_PER_THREAD; m++) {
                 if (m == num_my_units) break;
                 uint32_t pair2[4];
@@ -1155,11 +1153,11 @@ public:
             have_nan |= cnt_nan != 0;
 
             {
-                uint32_t out_ptr = cute::cast_smem_ptr_to_uint(smem.surviving_topk_pairs[survivor_buf_idx ^ 1]) + out_prefix * (uint32_t)sizeof(uint64_t);
-                CUTE_UNROLL
+                uint32_t out_ptr = ku::shared_address(smem.surviving_topk_pairs[survivor_buf_idx ^ 1]) + out_prefix * (uint32_t)sizeof(uint64_t);
+                _Pragma("unroll")
                 for (uint32_t m = 0; m < NUM_UINT32_RECONSTRUCT_PER_THREAD; m++) {
                     if (m == num_my_units) break;
-                    copy_selected_pairs_to_survivor(out_ptr, eq_quota, values[m], pivot_value_x2_bits, cute::cast_smem_ptr_to_uint(unit_to_pair_ptr(unit_base + m)));
+                    copy_selected_pairs_to_survivor(out_ptr, eq_quota, values[m], pivot_value_x2_bits, ku::shared_address(unit_to_pair_ptr(unit_base + m)));
                 }
             }
 
@@ -1197,7 +1195,7 @@ public:
                 smem.aiu_load_full_bar[aiu_buf_idx].wait(aiu_buf_phase);
                 ValueT values[NUM_ELEMS_PER_THREAD_PER_ROUND];
                 Base::template load_swizzled_slice<NUM_128b_PER_THREAD_PER_ROUND>(values, buf, smem_read_offset, chunk_swizzle_mask);
-                CUTE_UNROLL
+                _Pragma("unroll")
                 for (uint32_t j = 0; j < NUM_ELEMS_PER_THREAD_PER_ROUND; j += 2) {
                     uint32_t pair_mask;
                     asm volatile (
@@ -1231,7 +1229,7 @@ public:
             uint32_t seg_elem_base = current_permuted_segment * NUM_ELEMS_PER_SEG + offset_in_segment;
 
             // Element e of this thread's slice lives at smem_read_offset + (e ^ chunk_swizzle_mask)
-            uint32_t elem_addr_base = cute::cast_smem_ptr_to_uint(buf + smem_read_offset);
+            uint32_t elem_addr_base = ku::shared_address(buf + smem_read_offset);
 
             // Overlap the first load with the prefix scan.
             uint32_t first_hit_e = hit_mask != 0 ? __ffs(hit_mask) - 1u : 0u;
@@ -1242,7 +1240,7 @@ public:
 
             static_assert(NUM_ELEMS_PER_THREAD_PER_ROUND < 32);
             uint32_t lane_prefix = 0;
-            CUTE_UNROLL
+            _Pragma("unroll")
             for (uint32_t k = 0; k < 5; ++k) {
                 uint32_t bit = __ballot_sync(0xFFFFFFFF, (num_new_incomers >> k) & 1u) & ((1u << lane_idx) - 1u);
                 lane_prefix += (uint32_t)__popc(bit) << k;
@@ -1254,7 +1252,7 @@ public:
                 lane_prefix;
 
             if (is_warp_active && warp_total_hits != 0) {
-                uint32_t dst_ptr = cute::cast_smem_ptr_to_uint(smem.incoming_topk_pairs) + dst_slot * (uint32_t)sizeof(uint64_t);
+                uint32_t dst_ptr = ku::shared_address(smem.incoming_topk_pairs) + dst_slot * (uint32_t)sizeof(uint64_t);
                 if (hit_mask != 0) {
                     asm volatile ("ppu.st.shared.v2.u32 [%0], {%1, %2};" :: "r"(dst_ptr), "r"(seg_elem_base + first_hit_e), "r"(first_hit_val) : "memory");
                     dst_ptr += (uint32_t)sizeof(uint64_t);

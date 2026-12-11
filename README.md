@@ -5,13 +5,11 @@ DeepSelect provides BF16 and FP32 TopK on Zhenwu 810E and Zhenwu M890. The `deep
 ## Get the source
 
 ```bash
-git clone --recurse-submodules https://github.com/t-head/DeepSelect-for-sail
+git clone https://github.com/t-head/DeepSelect-for-sail
 cd DeepSelect-for-sail
 ```
 
-For an existing checkout, run `git submodule update --init --recursive` to initialize the ACTLIZE submodule at `csrc/3rdparty/actlize`. Run the same command after switching revisions to sync the submodule.
-
-Build from a Git checkout with the ACTLIZE submodule initialized.
+Build directly from the repository root without external submodules.
 
 ## Build and install
 
@@ -77,7 +75,7 @@ The benchmarks use a profiler to measure device kernel time. An FP32 call can la
 
 ## License
 
-DeepSelect retains the upstream [MIT license](LICENSE). The FP32 histogram path adapted from SGLang is covered by [Apache-2.0](third_party/sglang/LICENSE-SGLang). ACTLIZE includes its own [license](csrc/3rdparty/actlize/LICENSE.txt).
+DeepSelect retains the upstream [MIT license](LICENSE). The FP32 histogram path adapted from SGLang is covered by [Apache-2.0](third_party/sglang/LICENSE-SGLang).
 
 ## Acknowledgments
 
