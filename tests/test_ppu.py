@@ -280,7 +280,43 @@ def run_stream_checks(dtype):
             stream.synchronize()
             check_result(p, data, result)
         print(f"PASS: non-default stream and graph replay dtype={dtype} return_value={return_value}", flush=True)
+    if dtype == torch.float32:
+        for batch, width, k in ((64, 129280, 1024), (256, 129280, 1024), (64, 65792, 512)):
+            check_unordered_sampler_overflow(batch, width, k)
     return 0
+
+
+@torch.inference_mode()
+def check_unordered_sampler_overflow(batch, width, k):
+    torch.manual_seed(143)
+    scores = torch.randn(batch, width, dtype=torch.float32)
+    offsets = torch.arange(batch, dtype=torch.int32) * 101 - 333
+    output = torch.full((batch, 3, k), -1, dtype=torch.int32)
+    indices = output[:, 1]
+
+    def select():
+        return deep_select.topk(scores, k, sorted=False, indices_type=torch.int32,
+                                output_idx=indices, output_idx_offset=offsets)
+
+    def check(values):
+        columns = (indices - offsets[:, None]).long()
+        order = columns.sort(dim=1).values
+        assert bool(((columns >= 0) & (columns < width)).all())
+        assert bool((order[:, 1:] > order[:, :-1]).all())
+        assert bool((output[:, ::2] == -1).all())
+        assert torch.equal(values.view(torch.int32), scores.gather(1, columns).view(torch.int32))
+        torch.testing.assert_close(values.sort(dim=1, descending=True).values,
+                                   torch.topk(scores, k, sorted=True).values, rtol=0, atol=0)
+
+    check(select()[0])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        values, _ = select()
+    for decimals in (32, 4):
+        scores.copy_((torch.randn_like(scores) * decimals).round())
+        graph.replay()
+        check(values)
+    print(f"PASS: FP32 unordered b{batch}/n{width}/k{k}, ties and strided Graph outputs", flush=True)
 
 
 def main():
