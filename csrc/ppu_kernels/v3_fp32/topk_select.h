@@ -14,15 +14,20 @@
 namespace topk_select_fp32 {
 
 enum class Backend {
-    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix,
-    indexer_stream
+    short_passthrough,
+    reg_bitplane,
+    stream_exact,
+    coop_wide,
+    public_topk,
 };
 
 struct LaunchPlan {
     Backend backend;
-    uint32_t num_splits;
-    int64_t workspace_words;
-    WideSampleMode sample_mode = WideSampleMode::automatic;
+    uint32_t num_splits = 1;
+    int64_t workspace_words = 0;
+    RegBitplaneMode reg_mode = RegBitplaneMode::standard;
+    StreamExactMode stream_mode = StreamExactMode::sglang_stream;
+    bool public_short_tile = false;
 };
 
 template<typename Index>
@@ -35,7 +40,7 @@ inline bool use_fixed_radix(const TopkSelectArgs& args) {
 
 inline bool use_fixed_medium_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
     return args.vocab_size > 8192 && args.vocab_size <= 16384 &&
-           args.batch_size >= num_multiprocessors && args.batch_size < 4u * num_multiprocessors;
+           args.batch_size >= num_multiprocessors && args.batch_size < 8u * num_multiprocessors;
 }
 
 inline bool use_fixed_low_wave_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
@@ -58,7 +63,7 @@ inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolic
     const uint32_t num_multiprocessors = policy.sched_units;
     if (!args.end_ptr && args.return_value && args.batch_size >= 2 * num_multiprocessors &&
         args.vocab_size <= 16384 && args.topk <= 1024)
-        return {Backend::public_short_tile, 1, 0};
+        return {.backend = Backend::public_topk, .public_short_tile = true};
 
     const bool split_batch = policy.use_tuned_public ? args.batch_size <= 8 :
                              policy.waves(args.batch_size) <= policy.split_max_waves;
@@ -70,61 +75,132 @@ inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolic
                splits * 2 * 8192 <= args.vocab_size)
             splits *= 2;
         if (splits > 1)
-            return {Backend::row_split_merge, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+            return {.backend = Backend::public_topk, .num_splits = splits,
+                    .workspace_words = int64_t(args.batch_size) * splits * args.topk * 2};
     }
-    return {Backend::row_cta, 1, 0};
+    return {.backend = Backend::public_topk};
+}
+
+template<typename Index>
+inline RegBitplaneMode select_reg_bitplane_mode(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
+    if constexpr (sizeof(Index) == 4) {
+        const bool wide_short_tile = args.vocab_size > 2560u && args.vocab_size <= 4096u;
+        const bool use_raw_narrow = args.vocab_size > 4096u ||
+            (args.batch_size >= 32u * num_multiprocessors &&
+             (!wide_short_tile || args.batch_size >= 64u * num_multiprocessors));
+        if (args.end_ptr && args.topk == 2048 &&
+            args.batch_size >= 8u * num_multiprocessors && args.vocab_size <= 8192u &&
+            use_raw_narrow) {
+            return RegBitplaneMode::high_wave_narrow;
+        }
+        if (args.end_ptr && args.topk == 2048 &&
+            (use_fixed_low_wave_tile(args, num_multiprocessors) ||
+             use_packed_small_k2048(args, num_multiprocessors))) {
+            return RegBitplaneMode::low_wave_narrow;
+        }
+    }
+    return RegBitplaneMode::standard;
 }
 
 template<typename Index>
 inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPolicy& policy) {
     const uint32_t num_multiprocessors = policy.sched_units;
+    const auto reg_plan = [&](RegBitplaneMode mode) {
+        return LaunchPlan{.backend = Backend::reg_bitplane, .reg_mode = mode};
+    };
+    const auto stream_plan = [&](StreamExactMode mode) {
+        return LaunchPlan{.backend = Backend::stream_exact,
+                          .workspace_words = int64_t(args.batch_size) * STREAM_OVERFLOW_WORDS_PER_ROW,
+                          .stream_mode = mode};
+    };
     // Streaming reduces shared histogram group conflicts in this decode band.
     if (args.topk == 2048 &&
         policy.k2048_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
-        return {Backend::indexer_stream, 1, 0};
+        return stream_plan(StreamExactMode::arch_stream);
 
     if (use_fixed_radix<Index>(args)) {
         const bool aligned = fixed_radix_input_aligned(args);
         // A single streaming kernel avoids the short-row and tail launches in this band.
         if (aligned && policy.k512_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
-            return {Backend::indexer_stream, 1, 0};
+            return stream_plan(StreamExactMode::arch_stream);
         // Split rows when the next wave would be mostly empty. The
         // per-partition size limit below bounds register use for wide rows.
-        const bool medium_grid = args.vocab_size <= 32768 && args.batch_size < 2u * num_multiprocessors;
-        const bool wide_grid = args.vocab_size > 32768 && args.vocab_size <= 96u * 1024 &&
-                               args.batch_size < 3u * num_multiprocessors;
-        const bool partial_grid = medium_grid || wide_grid || args.batch_size < num_multiprocessors ||
-            uint64_t(args.batch_size) * 4 < uint64_t(num_multiprocessors) * 5;
+        const bool aligned_output = reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0 &&
+                                    args.stride_output_index_batch % 4 == 0;
+        const bool partial_grid = args.batch_size * 3u < num_multiprocessors ||
+            (aligned_output && args.batch_size <= 32u && args.vocab_size > 32768u);
         if (aligned && args.batch_size > 0 && partial_grid &&
             args.vocab_size > 16384) {
-            uint32_t splits = 2;
-            while (splits < 16 && splits * args.batch_size < 2 * num_multiprocessors &&
-                   splits * 2 * 4096 <= args.vocab_size)
-                splits *= 2;
-            // Also keep each partial CTA within the register capacity.
-            while (args.vocab_size > splits * 16384u) splits *= 2;
-            const bool aligned_output = reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0 &&
-                                        args.stride_output_index_batch % 4 == 0;
-            const auto backend = aligned_output ? Backend::register_split : Backend::row_split_merge;
-            return {backend, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+            uint32_t splits;
+            if (aligned_output && args.vocab_size > 32768u) {
+                if (args.vocab_size <= 65536u) {
+                    splits = std::min(8u, std::max(4u, (args.vocab_size + 8191u) / 8192u));
+                } else if (args.batch_size <= 19u) {
+                    splits = std::min(8u, std::max(5u, (args.vocab_size + 16383u) / 16384u));
+                } else {
+                    splits = std::min(16u, std::max(9u, (args.vocab_size + 8191u) / 8192u));
+                }
+            } else {
+                splits = 2;
+                while (splits < 16 && splits * args.batch_size < 2 * num_multiprocessors &&
+                       splits * 2 * 4096 <= args.vocab_size)
+                    splits *= 2;
+                // Keep each partial CTA within the 8 Ki register capacity.
+                while (args.vocab_size > splits * 8192u) splits *= 2;
+            }
+            return {.backend = aligned_output ? Backend::reg_bitplane : Backend::public_topk,
+                    .num_splits = splits,
+                    .workspace_words = int64_t(args.batch_size) * splits * args.topk * 2,
+                    .reg_mode = RegBitplaneMode::split_merge};
         }
         if (aligned && args.vocab_size > 32768 && args.vocab_size <= 65536 &&
             args.batch_size >= 3u * num_multiprocessors && args.batch_size < 4u * num_multiprocessors &&
             sglang_adaptive_layout<Index>(args, num_multiprocessors))
-            return {Backend::histogram, 1, 0};
-        return {Backend::fixed_radix, 1, 0};
+            return stream_plan(StreamExactMode::sglang_stream);
+        const bool adaptive_grid = args.batch_size >= (args.vocab_size <= 16384 ? 8u : 4u) * num_multiprocessors;
+        if (aligned && args.vocab_size > 8192 && adaptive_grid) {
+            if (args.vocab_size <= 16384) {
+                if (((args.vocab_size <= 12288 && args.batch_size >= 256u * num_multiprocessors) ||
+                     (args.vocab_size <= 13u * 1024u && args.batch_size >= 512u * num_multiprocessors)) &&
+                    reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0 &&
+                    args.stride_output_index_batch % 4 == 0)
+                    return stream_plan(StreamExactMode::fixed_k512);
+                return reg_plan(RegBitplaneMode::medium_k512);
+            }
+            return stream_plan(StreamExactMode::fixed_k512);
+        }
+        constexpr uint32_t fixed_bounded_capacity = 32768;
+        const bool bounded_grid = args.vocab_size <= 8192 ||
+                                  args.vocab_size > 16384 || args.batch_size < 8u * num_multiprocessors;
+        const bool four_warp_narrow = args.topk == 512 && args.vocab_size > 2048;
+        const bool narrow_grid = (four_warp_narrow || args.batch_size >= 8u * num_multiprocessors) &&
+                                 args.vocab_size >= 2u * args.topk && args.vocab_size < 5u * args.topk;
+        const bool regular_bounded = args.batch_size >= 2u * num_multiprocessors &&
+            (narrow_grid || (args.vocab_size >= 5u * args.topk &&
+                             args.vocab_size <= fixed_bounded_capacity && bounded_grid));
+        const bool narrow_one_wave = args.batch_size >= num_multiprocessors && args.topk == 512 &&
+                                     args.vocab_size > 1536 && args.vocab_size <= 2048;
+        const bool low_occupancy_bounded = args.batch_size < 2u * num_multiprocessors &&
+            (narrow_one_wave || (args.vocab_size > 4096 && args.vocab_size <= 16384));
+        if (aligned && (regular_bounded || low_occupancy_bounded || args.vocab_size <= 16384u))
+            return reg_plan(RegBitplaneMode::standard);
+        return stream_plan(StreamExactMode::fixed_k512);
     }
     if (use_k2048_midwidth_exact<Index>(args, num_multiprocessors) ||
         use_k2048_low_wave_exact<Index>(args, num_multiprocessors) ||
         use_k2048_large_prefill_exact<Index>(args, num_multiprocessors))
-        return {Backend::histogram, 1, 0};
+        return stream_plan(StreamExactMode::sglang_stream);
     const bool index_only = !args.return_value && !args.sorted_value && !args.sorted_index;
     const bool aligned = reinterpret_cast<uintptr_t>(args.input) % 16 == 0 &&
                          reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0;
-    const uint32_t small_tile = args.batch_size < num_multiprocessors ? 4096u : 7168u;
+    const uint32_t small_tile = args.batch_size < num_multiprocessors ? 4096u : 8192u;
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         args.batch_size < 8u * num_multiprocessors && args.vocab_size > args.topk && args.vocab_size <= small_tile) {
-        return {use_packed_small_k2048(args, num_multiprocessors) ? Backend::bounded : Backend::histogram, 1, 0};
+        if (args.batch_size >= num_multiprocessors)
+            return reg_plan(RegBitplaneMode::low_wave_narrow);
+        if (use_packed_small_k2048(args, num_multiprocessors))
+            return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
+        return stream_plan(StreamExactMode::sglang_stream);
     }
     const bool reusable_output = index_only || args.vocab_size <= 16384 ||
         (args.end_ptr && aligned && args.topk <= SGLANG_LOCAL_CAPACITY / 2) ||
@@ -143,28 +219,28 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
         (args.batch_size >= 8 * num_multiprocessors ||
          (sizeof(Index) == 4 && args.topk == 512 && args.batch_size >= 4 * num_multiprocessors)) &&
         ((args.topk >= 1024 && args.vocab_size > args.topk &&
-          args.vocab_size <= (sizeof(Index) == 4 && args.topk == 2048 ? 8192u : 16384u)) || (args.topk <= SGLANG_LOCAL_CAPACITY / 2 && args.topk >= 256 && args.vocab_size >= 4u * args.topk && args.vocab_size <= 8192)))
-        return {Backend::bounded, 1, 0};
+          args.vocab_size <= (sizeof(Index) == 4 && args.topk == 2048 && args.batch_size > 32u * num_multiprocessors ? 8192u : 16384u)) ||
+         (args.topk <= SGLANG_LOCAL_CAPACITY / 2 && args.topk >= 256 && args.vocab_size >= 4u * args.topk && args.vocab_size <= 8192)))
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
     // One-wave grids can use register selection up to the 8 Ki tile.
     const uint32_t narrow_capacity = args.batch_size < 2u * num_multiprocessors ? 8192u : 7168u;
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         args.batch_size >= num_multiprocessors && args.vocab_size > args.topk &&
-        args.vocab_size <= narrow_capacity) {
-        return {Backend::bounded, 1, 0};
-    }
+        args.vocab_size <= narrow_capacity)
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         args.batch_size < num_multiprocessors && args.vocab_size > args.topk &&
         args.vocab_size <= 2u * args.topk) {
         // Two column partitions would each contain at most K elements.
         // Select from the row directly and skip the identity workspace copy.
-        return {Backend::bounded, 1, 0};
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
     }
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         use_fixed_low_wave_tile(args, num_multiprocessors))
-        return {Backend::bounded, 1, 0};
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         (use_fixed_medium_tile(args, num_multiprocessors) || use_fixed_wide_tile(args, num_multiprocessors)))
-        return {Backend::bounded, 1, 0};
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
     // Split low-wave long rows into register-resident tiles, with at most
     // 8 Ki candidates in the exact merge for K=1024.
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 1024 &&
@@ -173,33 +249,51 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
         args.batch_size * 2u >= num_multiprocessors &&
         args.batch_size < 2u * num_multiprocessors) {
         constexpr uint32_t splits = 8;
-        return {Backend::register_split, splits, int64_t(args.batch_size) * splits * args.topk * 2};
+        return {.backend = Backend::reg_bitplane, .num_splits = splits,
+                .workspace_words = int64_t(args.batch_size) * splits * args.topk * 2,
+                .reg_mode = RegBitplaneMode::split_merge};
+    }
+    // Low-batch mid/long-width K=2048 (32Ki..256Ki): register split-merge avoids
+    // multi-kernel sampling latency and handles mixed short/long rows without M2 fallback.
+    if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
+        args.stride_input_batch % 4 == 0 && args.stride_output_index_batch % 4 == 0 &&
+        args.batch_size > 0 && args.batch_size < 36u &&
+        args.vocab_size > 32768 && args.vocab_size <= 262144) {
+        // Wider 32Ki tiles must fit in a single wave. Otherwise keep sampling.
+        const bool wide = args.vocab_size > 131072u;
+        const uint32_t span = wide ? 32768u : 16384u;
+        const uint32_t min_splits = args.vocab_size <= 65536u
+            ? 4u
+            : std::min(8u, std::max(5u, (args.vocab_size + span - 1u) / span));
+        if (!wide || args.batch_size * min_splits <= num_multiprocessors) {
+            const uint32_t splits = wide && args.batch_size * 8u <= num_multiprocessors ? 8u : min_splits;
+            return {.backend = Backend::reg_bitplane, .num_splits = splits,
+                    .workspace_words = int64_t(args.batch_size) * splits * args.topk * 2,
+                    .reg_mode = RegBitplaneMode::split_merge};
+        }
     }
     const bool adaptive_layout = sglang_adaptive_layout<Index>(args, num_multiprocessors);
-    const bool two_to_four_waves = args.batch_size >= 2u * num_multiprocessors &&
-        args.batch_size < 4u * num_multiprocessors;
-    const bool wide_four_wave = args.batch_size >= 4u * num_multiprocessors &&
-        args.batch_size < 5u * num_multiprocessors && args.vocab_size > 7u * 16384u;
-    const bool packed_waves = (two_to_four_waves || wide_four_wave ||
-        (args.batch_size >= 5u * num_multiprocessors && args.batch_size < 12u * num_multiprocessors)) &&
-        args.batch_size <= 512u && args.vocab_size > 98304 && args.vocab_size <= 131072;
-    const bool split_widest_rows = two_to_four_waves && args.batch_size < 3u * num_multiprocessors &&
-        args.vocab_size > 15u * 32768u && args.vocab_size <= 524288u;
+    const bool split_widest_rows = args.batch_size >= 2u * num_multiprocessors &&
+        args.batch_size < 6u * num_multiprocessors &&
+        (args.vocab_size > 196608u ||
+         (args.batch_size <= 3u * num_multiprocessors && args.vocab_size > 114688u && args.vocab_size < 128000u));
     if (sizeof(Index) == 4 && args.topk == 2048 && adaptive_layout && aligned &&
         args.stride_output_index_batch % 4 == 0 && split_widest_rows) {
-        const uint32_t splits = (8u * num_multiprocessors + args.batch_size - 1u) / args.batch_size;
-        return {Backend::wide_sample, splits,
-                int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS)};
+        const uint32_t min_splits = (args.vocab_size > 196608u && args.vocab_size <= 262144u) ? 5u : 4u;
+        const uint32_t splits = std::max(min_splits, (12u * num_multiprocessors + args.batch_size - 1u) / args.batch_size);
+        return {.backend = Backend::coop_wide, .num_splits = splits,
+                .workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS + 1) + 2};
     }
-    const bool grouped_tail = two_to_four_waves &&
-        args.vocab_size > 7u * 32768u && args.vocab_size <= 262144;
-    const bool grouped_waves = args.batch_size >= 4u * num_multiprocessors &&
-        args.batch_size < 8u * num_multiprocessors && args.vocab_size > 98304 && args.vocab_size <= 262144 &&
-        (args.vocab_size > 147456 ||
-         (args.batch_size >= 5u * num_multiprocessors && args.batch_size < 6u * num_multiprocessors));
-    if (sizeof(Index) == 4 && args.topk == 2048 && adaptive_layout && aligned &&
-        args.stride_output_index_batch % 4 == 0 && (grouped_waves || grouped_tail || packed_waves)) {
-        return {Backend::wide_sample, 1, int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1), WideSampleMode::grouped};
+    if constexpr (sizeof(Index) == 4) {
+        // Direct single-layer reg_bitplane routing for low-wave K=2048 (8Ki..16Ki) and 8Ki..8448 bands.
+        // T1: <1 wave 4Ki..6Ki K=2048 falls through to exact_topk<1024> instead of 160t/192t small tiles.
+        const bool aligned_low_wave = aligned && args.stride_input_batch % 4 == 0;
+        if (args.topk == 2048 && args.vocab_size > 8192 && args.vocab_size <= 16384 &&
+            args.batch_size < num_multiprocessors && args.end_ptr && index_only) {
+            return reg_plan(args.vocab_size > 12288 && aligned_low_wave
+                                ? RegBitplaneMode::low_wave_medium
+                                : RegBitplaneMode::standard);
+        }
     }
     // Below four rows per CU, partition wide K2048 scans using the existing
     // certified candidate workspace. Bound the new route to disjoint buffers.
@@ -221,29 +315,30 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
                 args.topk == 2048 && (use_midwidth_workspace || args.vocab_size >= 65536);
             if (args.batch_size < 2u * num_multiprocessors) {
                 if (split_sample_band) {
-                    const uint32_t splits = std::min(64u, std::max(1u,
-                        (num_multiprocessors * 8 + args.batch_size - 1) / args.batch_size));
-                    return {Backend::histogram, splits,
-                            int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS)};
+                    const uint32_t target_ctas =
+                        (uint64_t(args.batch_size) * args.vocab_size <= uint64_t(num_multiprocessors) * 131072u)
+                            ? (num_multiprocessors * 2u)
+                            : (num_multiprocessors * 4u);
+                    const uint32_t width_splits = std::max(1u, args.vocab_size / 4096u);
+                    const uint32_t cta_splits = std::max(1u, target_ctas / args.batch_size);
+                    const uint32_t splits = std::min({64u, width_splits, cta_splits});
+                    return {.backend = Backend::coop_wide, .num_splits = splits,
+                            .workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + SGLANG_SPLIT_EXTRA_WORDS + 1) + 2};
                 }
             } else if (!stream_exact_band &&
                        (use_midwidth_workspace || args.vocab_size >= 65536 ||
                         (args.vocab_size >= 32768 && args.batch_size >= 8u * num_multiprocessors))) {
-                // The trailing batch policy survives Graph launches.
-                const bool classify_lengths = sizeof(Index) == 4 && args.topk == 2048 && index_only &&
-                    adaptive_layout && args.batch_size >= 8u * num_multiprocessors &&
-                    args.vocab_size >= 32768 && args.vocab_size <= 65536;
-                return {Backend::histogram, 1, int64_t(args.batch_size) * SGLANG_WORKSPACE_WORDS +
-                                                unsigned(classify_lengths)};
+                return {.backend = Backend::coop_wide, .num_splits = 1,
+                        .workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1) + 2};
             }
         }
-        return {Backend::histogram, 1, 0};
+        return stream_plan(StreamExactMode::sglang_stream);
     }
 
     constexpr uint32_t bounded_capacity = sizeof(Index) == 4 ? 32768u : 16384u;
     if ((compact_rank && args.vocab_size <= bounded_capacity) ||
         (reusable_output && args.vocab_size <= 16384 && args.batch_size >= 2 * num_multiprocessors))
-        return {Backend::bounded, 1, 0};
+        return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
 
     return select_public_plan(args, policy);
 }
@@ -285,62 +380,33 @@ void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectA
     args.ppu_split_count = plan.num_splits;
 
     switch (plan.backend) {
-        case Backend::indexer_stream:
-            plan_indexer_stream(sequence, args, policy);
+        case Backend::short_passthrough:
+            plan_short_identity(sequence, args, num_multiprocessors);
             return;
-        case Backend::fixed_radix:
-            plan_fixed_radix_topk(sequence, args, num_multiprocessors);
+        case Backend::reg_bitplane:
+            plan_reg_bitplane(sequence, args, plan.reg_mode, num_multiprocessors);
             return;
-        case Backend::histogram:
-            if constexpr (sizeof(Index) == 4) {
-                plan_sglang_topk<int32_t>(sequence, args, num_multiprocessors);
-                return;
+        case Backend::stream_exact:
+            switch (plan.stream_mode) {
+                case StreamExactMode::arch_stream:
+                    plan_indexer_stream(sequence, args, policy);
+                    return;
+                case StreamExactMode::fixed_k512:
+                    plan_fixed_stream_k512(sequence, args, num_multiprocessors);
+                    return;
+                case StreamExactMode::sglang_stream:
+                    if constexpr (sizeof(Index) == 4) {
+                        plan_sglang_stream(sequence, args, num_multiprocessors);
+                        return;
+                    }
+                    break;
             }
             break;
-        case Backend::register_split:
-            plan_register_split(sequence, args);
+        case Backend::coop_wide:
+            plan_coop_wide_auto(sequence, args, num_multiprocessors);
             return;
-        case Backend::wide_sample:
-            plan_wide_sample(sequence, args, policy, plan.sample_mode);
-            return;
-        case Backend::bounded:
-            if constexpr (sizeof(Index) == 4) {
-                const bool compact_tile = args.vocab_size > 3584u && args.vocab_size <= 3840u;
-                const bool grouped_short_tile = args.vocab_size > 2560u && args.vocab_size <= 3072u;
-                const bool use_raw_narrow = args.vocab_size > 4096u || grouped_short_tile ||
-                    (args.batch_size >= 32u * num_multiprocessors && !compact_tile) ||
-                    (args.batch_size < 12u * num_multiprocessors && args.vocab_size > 3584u);
-                if (args.end_ptr && args.topk == 2048 &&
-                    args.batch_size >= 8u * num_multiprocessors && args.vocab_size <= 8192u &&
-                    use_raw_narrow) {
-                    plan_fixed_high_wave_narrow(sequence, args);
-                    return;
-                }
-                if (args.end_ptr && args.topk == 2048 &&
-                    (use_fixed_low_wave_tile(args, num_multiprocessors) ||
-                     use_packed_small_k2048(args, num_multiprocessors))) {
-                    plan_fixed_low_wave_narrow(sequence, args);
-                    return;
-                }
-                const bool identity_split = args.batch_size < num_multiprocessors &&
-                    args.vocab_size > args.topk && args.vocab_size <= 2u * args.topk;
-                if (args.end_ptr && args.topk == 2048 &&
-                    (identity_split ||
-                     use_fixed_medium_tile(args, num_multiprocessors) ||
-                     use_fixed_wide_tile(args, num_multiprocessors) ||
-                     (args.batch_size >= num_multiprocessors && args.vocab_size <= 7168) ||
-                     (args.batch_size >= 8u * num_multiprocessors && args.vocab_size <= 8192))) {
-                    plan_register_bitplane(sequence, args);
-                    return;
-                }
-            }
-            plan_register_bitplane(sequence, args);
-            return;
-        case Backend::public_short_tile:
-            if (plan_public_short_tile<Index>(sequence, args, policy)) return;
-            [[fallthrough]];
-        case Backend::row_cta:
-        case Backend::row_split_merge:
+        case Backend::public_topk:
+            if (plan.public_short_tile && plan_public_short_tile<Index>(sequence, args, policy)) return;
             if (plan_public_row_ctas<Index>(sequence, args, policy)) return;
             if constexpr (sizeof(Index) == 4) {
                 const bool stream_contract = args.end_ptr && !args.return_value &&
@@ -366,10 +432,14 @@ bool is_indexer_request(const TopkSelectArgs& args, const ArchPolicy& policy) {
             (args.vocab_size <= 16384 ||
              (args.vocab_size > 65536 && args.vocab_size <= 131072 &&
               uint64_t(args.batch_size) * 2 >= policy.sched_units && args.batch_size < 2u * policy.sched_units));
+        const bool short_passthrough_ok = args.vocab_size <= args.topk &&
+            (args.topk == 512 || args.topk == 1024 || args.topk == 2048) &&
+            input % 4 == 0;
         if (args.batch_size && args.end_ptr && aligned_output &&
             !args.return_value && !args.sorted_value && !args.sorted_index &&
             ((aligned_input && (k512_width || k1024_width || args.topk == 2048)) ||
-             (k512_width && args.vocab_size > args.topk))) {
+             (k512_width && args.vocab_size > args.topk) ||
+             short_passthrough_ok)) {
             const auto rows = uint64_t(args.batch_size - 1);
             const auto input_end = input + (rows * args.stride_input_batch + args.vocab_size) * sizeof(float);
             const auto output_end = output + (rows * args.stride_output_index_batch + args.topk) * sizeof(Index);
@@ -384,7 +454,7 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
     if (is_indexer_request<Index>(args, policy)) {
         ExecutionPlan result{BackendDomain::indexer, {}, std::nullopt};
         if (args.vocab_size <= args.topk) {
-            plan_short_identity(result.primary, args, policy.sched_units);
+            plan_kernel_sequence<Index>(result.primary, {.backend = Backend::short_passthrough}, args, policy);
             return result;
         }
         if (!policy.use_tuned_indexer) {
@@ -399,7 +469,7 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
     }
 
     const auto sampler = plan_sampler(args, policy);
-    constexpr LaunchPlan single_row{Backend::row_cta, 1, 0};
+    constexpr LaunchPlan single_row{.backend = Backend::public_topk};
     if (sampler.route != SamplerRoute::none) {
         ExecutionPlan result{BackendDomain::sampler, {}, std::nullopt};
         result.primary.num_splits = 1;

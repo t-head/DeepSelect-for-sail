@@ -4,61 +4,29 @@
 // See README.md and third_party/sglang/LICENSE-SGLang.
 
 #pragma once
-
 namespace indexer {
-
 using topk_select_common::is_nan_bits;
-
 namespace detail {
-
-constexpr unsigned BINS = 256;
-constexpr unsigned CAP = SGLANG_LOCAL_CAPACITY;
-constexpr unsigned SAMPLE_CAP = SGLANG_SAMPLE_CAPACITY;
-constexpr unsigned SPLIT_BOUNDARY_WITNESS = 1u << 31;
-constexpr unsigned TINY_POSITIVE_LIMIT = 0x38800000u;
-
-enum LongRowPolicy : unsigned { irregular_rows, radix_rows, positive_rows, sampled_rows };
-
-enum StreamSamplePolicy : unsigned {
-    baseline_range, separated_positive_range, sparse_positive_range, near_zero_range, narrow_mantissa_range,
-    increasing_order, decreasing_order, maximum_fp32_range
-};
-
+constexpr unsigned BINS = 256, CAP = SGLANG_LOCAL_CAPACITY, SAMPLE_CAP = SGLANG_SAMPLE_CAPACITY;
 struct Histogram {
     unsigned data[BINS];
     __device__ unsigned& operator[](unsigned i) { return data[i]; }
 };
-
 template <uint32_t THREADS, unsigned BucketCount>
 struct StreamingRank {
     static constexpr unsigned WARPS = THREADS / 32;
-    unsigned hist[BucketCount], warps[WARPS];
-    unsigned threshold, above, equal;
+    unsigned hist[BucketCount], warps[WARPS], threshold, above, equal;
+    unsigned pad[256];
 };
-
 template <uint32_t THREADS>
 struct Shared {
     static constexpr unsigned WARPS = THREADS / 32;
     Histogram hist;
-    union {
-        struct {
-            unsigned keys[CAP], indices[CAP];
-        };
-        unsigned selected[2 * CAP];
-    };
-    unsigned warps[WARPS], minimum[WARPS];
-    unsigned threshold, above, equal, nan, write, count, eqwrite;
+    union { struct { unsigned keys[CAP], indices[CAP]; }; unsigned selected[2 * CAP]; };
+    unsigned warps[WARPS], minimum[WARPS], threshold, above, equal, nan, write, count, eqwrite;
 };
-
-template <uint32_t THREADS>
-using StreamingHistogram = StreamingRank<THREADS, 4096>;
-
-template <uint32_t THREADS>
-struct NarrowRankState {
-    unsigned warps[THREADS / 32], minimum[THREADS / 32], threshold, above, equal, write, eqwrite;
-};
-
-template <uint32_t THREADS, typename Index, bool AGGREGATE_COARSE = false>
+template <uint32_t THREADS> using StreamingHistogram = StreamingRank<THREADS, 4096>;
+template <uint32_t THREADS, typename Index>
 __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row = blockIdx.x);
 
 __device__ uint4 load4(const unsigned* x, unsigned i, unsigned len) {
@@ -124,41 +92,25 @@ __device__ __forceinline__ void count_coarse_vector(
         unsigned (&hist)[BINS], unsigned bits, bool aggregate) {
     const unsigned bin = coarse(bits);
     if (aggregate) {
-        const unsigned peers = __match_any_sync(0xffffffffu, bin);
-        if ((threadIdx.x & 31) == unsigned(__ffs(peers) - 1))
-            atomicAdd(&hist[bin], unsigned(__popc(peers)));
+        const unsigned b0 = __shfl_sync(0xffffffffu, bin, 0);
+        if (__all_sync(0xffffffffu, bin == b0)) { if ((threadIdx.x & 31) == 0) atomicAdd(&hist[b0], 32u); }
+        else atomicAdd(&hist[bin], 1u);
     } else {
         atomicAdd(&hist[bin], 1u);
     }
 }
 
-// Classify rows on device: the tensor width is not each row's valid length.
 __device__ __forceinline__ unsigned* batch_length_flag(TopkSelectArgs a) {
     return static_cast<unsigned*>(a.ppu_workspace) + uint64_t(a.batch_size) * SGLANG_WORKSPACE_WORDS;
 }
-
 __device__ unsigned* sample_meta(TopkSelectArgs a, unsigned row) {
     return static_cast<unsigned*>(a.ppu_workspace) + uint64_t(row) * SGLANG_WORKSPACE_WORDS;
 }
-
 __device__ __forceinline__ unsigned* split_row_hist(TopkSelectArgs a, unsigned row) {
-    return static_cast<unsigned*>(a.ppu_workspace) +
-           uint64_t(a.batch_size) * SGLANG_WORKSPACE_WORDS +
+    return static_cast<unsigned*>(a.ppu_workspace) + uint64_t(a.batch_size) * SGLANG_WORKSPACE_WORDS +
            uint64_t(row) * SGLANG_SPLIT_EXTRA_WORDS;
 }
-
-__device__ __forceinline__ unsigned* split_row_ctrl(TopkSelectArgs a, unsigned row) {
-    return split_row_hist(a, row) + SGLANG_SPLIT_HIST_WORDS;
-}
-
-__device__ __forceinline__ unsigned* candidate_state(TopkSelectArgs a, unsigned row) {
-    return batch_length_flag(a) + 1 + row;
-}
-
-// Each split checks the magnitude of every valid value before finish.
-__device__ __forceinline__ bool split_proved_zero_row(const unsigned* meta, unsigned length) {
-    return meta[0] == 0x80000000u && meta[1] == length && !meta[7];
-}
+__device__ __forceinline__ unsigned* split_row_ctrl(TopkSelectArgs a, unsigned row) { return split_row_hist(a, row) + SGLANG_SPLIT_HIST_WORDS; }
 
 __device__ __forceinline__ unsigned stream_bin(unsigned bits) {
     constexpr int FIRST = (127 - 16) * 64;
@@ -224,21 +176,16 @@ __device__ void select_stream_rank_warp(const unsigned* bins, unsigned k, unsign
     }
 }
 
-__device__ __forceinline__ bool sample_has_maximum_fp32(unsigned bits, unsigned length, unsigned k) {
-    const unsigned maxima = __popc(__ballot_sync(0xffffffffu, bits == 0x7f800000u || bits == 0x7f7fffffu));
-    return uint64_t(maxima) * length >= 32ull * k;
-}
-
 // Suffix scan of histogram groups. The one group containing rank k writes
 // the exact threshold and counts; all threads take the same barriers.
 template <uint32_t THREADS, unsigned N, typename S>
 __device__ void select_hist(S& s, unsigned k) {
     constexpr unsigned ITEMS=N<THREADS?1:N/THREADS;
-    constexpr unsigned ACTIVE_WARPS=(N<THREADS?N:THREADS)/32;
+    constexpr unsigned ACTIVE_WARPS=(N<THREADS?(N+31u):THREADS)/32u;
     unsigned t=threadIdx.x,lane=t&31,warp=t>>5,sum=0,suffix=0;
     if(warp<ACTIVE_WARPS){
     #pragma unroll
-        for(unsigned j=0;j<ITEMS;++j)sum+=s.hist[t*ITEMS+j];
+        for(unsigned j=0;j<ITEMS;++j)if(N>=32u||t*ITEMS+j<N)sum+=s.hist[t*ITEMS+j];
         suffix=sum;
     #pragma unroll
         for(unsigned d=1;d<32;d*=2){
@@ -253,7 +200,7 @@ __device__ void select_hist(S& s, unsigned k) {
             lane>warp && lane<ACTIVE_WARPS?s.warps[lane]:0u);
         if(higher<k && higher+sum>=k){
             for(int j=ITEMS-1;j>=0;--j){
-                unsigned b=t*ITEMS+j,n=s.hist[b];
+                unsigned b=t*ITEMS+j,n=(N>=32u||b<N)?s.hist[b]:0u;
                 if(higher<k && higher+n>=k){s.threshold=b;s.above=higher;s.equal=n;break;}
                 higher+=n;
             }
@@ -469,7 +416,7 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
                 magnitude = max(magnitude, bits & 0x7fffffffu);
                 entry.x = ordered_key_from_bits(bits);
             } else if constexpr (INDEX_ONLY) {
-                const unsigned idx = reinterpret_cast<const unsigned*>(pairs)[p];
+                const unsigned idx = reinterpret_cast<const volatile unsigned*>(pairs)[p];
                 const auto* x = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
                 entry = uint2{ordered_key_from_bits(x[idx]), idx};
             } else if constexpr (STAGED) {
@@ -514,8 +461,10 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
             unsigned key=keys[j];bool valid=column(j)<count && (key&mask)==prefix;
             unsigned bin=(key>>shift)&255;
             if(shift==first_shift){
-                unsigned peers=__match_any_sync(0xffffffffu,valid?bin:256u);
-                if(valid && lane==unsigned(__ffs(peers)-1))atomicAdd(&s.hist[bin],unsigned(__popc(peers)));
+                const unsigned b0=__shfl_sync(0xffffffffu,valid?bin:256u,0);
+                if(b0<256u && __all_sync(0xffffffffu,valid && bin==b0)){
+                    if(lane==0u) atomicAdd(&s.hist[b0],32u);
+                } else if(valid) atomicAdd(&s.hist[bin],1u);
             } else if(valid) atomicAdd(&s.hist[bin],1u);
         }
         __syncthreads();select_hist<THREADS, 256>(s,remain);
@@ -551,499 +500,11 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
     for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
         bool keep = (greater >> j) & 1;
         if (((equal >> j) & 1) && quota) { keep = true; --quota; }
-        if (keep) {
+        if (keep && pos < a.topk) {
             if constexpr (FULL_ROW) out[pos++] = Index(column(j)) + offset;
             else out[pos++] = Index(indices[j]) + offset;
         }
     }
-}
-
-template <uint32_t THREADS, typename Index, bool STREAMING = false, typename State>
-__device__ bool finish_narrow_indices(TopkSelectArgs a, State& s, const unsigned* scores,
-                                             unsigned row, unsigned length, unsigned* digits) {
-    constexpr unsigned WARPS = THREADS / 32;
-    if (a.return_value || a.sorted_value || a.sorted_index || (!STREAMING && a.topk != 512)) return false;
-    constexpr unsigned bins = 4096, samples = 256;
-    const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const unsigned sample = t < samples ? scores[(uint64_t(length) * (2 * t + 1)) / (2 * samples)] : 0u;
-    const unsigned lo = __reduce_min_sync(0xffffffffu, t < samples ? sample : 0xffffffffu);
-    const unsigned hi = __reduce_max_sync(0xffffffffu, sample);
-    if (lane == 0) {
-        s.minimum[warp] = lo;
-        s.warps[warp] = hi;
-    }
-    __syncthreads();
-    const unsigned low = __reduce_min_sync(0xffffffffu, lane < WARPS ? s.minimum[lane] : 0xffffffffu);
-    const unsigned high = __reduce_max_sync(0xffffffffu, lane < WARPS ? s.warps[lane] : 0u);
-    const unsigned origin = low & ~(bins - 1u);
-    // A single normal positive exponent/aligned mantissa interval supplies
-    // exact digits. The full scan proves containment before any output.
-    if (origin < 0x00800000u || high >= 0x7f800000u || high - origin >= bins || low == high)
-        return false;
-    for (unsigned bin = t; bin < bins; bin += THREADS) digits[bin] = 0;
-    if (t == 0) s.write = s.eqwrite = 0;
-    __syncthreads();
-    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-    const unsigned full = length / (4 * THREADS) * (4 * THREADS);
-    bool outside = false;
-    for (unsigned tile = 0; tile < length; tile += 4 * THREADS) {
-        const unsigned start = tile + 4 * t;
-        const bool full_tile = tile < full;
-        const uint4 words = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + start)
-                                                : load4(scores, start, length);
-        const unsigned bits[4] = {words.x, words.y, words.z, words.w};
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            if (full_tile || start + j < length) {
-                const unsigned digit = bits[j] - origin;
-                outside |= digit >= bins;
-                if (digit < bins) atomicAdd(digits + digit, 1u);
-            }
-        }
-    }
-    if (__syncthreads_or(outside)) return false;
-    struct HistogramView {
-        unsigned* hist;
-        unsigned* warps;
-        unsigned& threshold;
-        unsigned& above;
-        unsigned& equal;
-    };
-    HistogramView histogram{digits, s.warps, s.threshold, s.above, s.equal};
-    select_hist<THREADS, bins>(histogram, a.topk);
-    const unsigned threshold = origin + s.threshold, higher = s.above;
-    auto* output = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    for (unsigned tile = 0; tile < length; tile += 4 * THREADS) {
-        const unsigned start = tile + 4 * t;
-        const bool full_tile = tile < full;
-        const uint4 words = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + start)
-                                                : load4(scores, start, length);
-        const unsigned bits[4] = {words.x, words.y, words.z, words.w};
-        unsigned greater = 0, equal = 0;
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const bool valid = full_tile || start + j < length;
-            greater |= unsigned(valid && bits[j] > threshold) << j;
-            equal |= unsigned(valid && bits[j] == threshold) << j;
-        }
-        if (!__any_sync(0xffffffffu, greater | equal)) continue;
-        uint2 slots = reserve_vector(&s.write, &s.eqwrite, greater, equal);
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            const Index index = Index(start + j) + offset;
-            if (greater & (1u << j)) output[slots.x++] = index;
-            if (equal & (1u << j)) {
-                const unsigned slot = higher + slots.y++;
-                if (slot < a.topk) output[slot] = index;
-            }
-        }
-    }
-    return true;
-}
-
-template <uint32_t THREADS, typename Index>
-__device__ bool finish_certified_infinity_indices(TopkSelectArgs a,
-                                                        const unsigned* scores,
-                                                        unsigned row, unsigned length,
-                                                        unsigned* scratch_indices) {
-    if (a.return_value || a.sorted_value || a.sorted_index) return false;
-    constexpr unsigned sample_count = 256;
-    constexpr unsigned positive_infinity = 0x7f800000u;
-    const unsigned t = threadIdx.x;
-    const bool sampled_inf = t < sample_count &&
-        scores[(uint64_t(length) * (2 * t + 1)) / (2 * sample_count)] == positive_infinity;
-    const unsigned inf_count = __syncthreads_count(sampled_inf);
-    // The preceding histogram has already certified the row as NaN-free.
-    // The sample only decides whether to try an exact count.
-    if (2u * inf_count * length < sample_count * a.topk) return false;
-    __shared__ unsigned count;
-    if (t == 0) count = 0;
-    __syncthreads();
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const unsigned offset = a.output_idx_offset ? unsigned(a.output_idx_offset[row]) : 0u;
-    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-    const auto collect = [&](uint4 input, unsigned start, bool full) {
-        const unsigned bits[4] = {input.x, input.y, input.z, input.w};
-        unsigned matches = 0;
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            if (full || start + j < length) {
-                matches |= unsigned(bits[j] == positive_infinity) << j;
-            }
-        }
-        if (__any_sync(0xffffffffu, matches)) {
-            const uint4 reserved = reserve_sample(&count, matches);
-            const unsigned slots[4] = {reserved.x, reserved.y, reserved.z, reserved.w};
-        #pragma unroll
-            for (unsigned j = 0; j < 4; ++j)
-                if ((matches & (1u << j)) && slots[j] < a.topk)
-                    scratch_indices[slots[j]] = start + j;
-        }
-    };
-    const unsigned full = length / (4 * THREADS) * (4 * THREADS);
-    for (unsigned base = 0; base < length; base += 4 * THREADS) {
-        const unsigned current = __shfl_sync(0xffffffffu,
-            (t & 31u) == 0 ? *static_cast<const volatile unsigned*>(&count) : 0u, 0);
-        if (current >= a.topk) break;
-        const unsigned start = base + 4 * t;
-        const bool full_tile = base < full;
-        const uint4 words = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + start)
-                                      : load4(scores, start, length);
-        collect(words, start, full_tile);
-    }
-    __syncthreads();
-    if (count < a.topk) return false;
-    for (unsigned slot = t; slot < a.topk; slot += THREADS)
-        out[slot] = Index(scratch_indices[slot] + offset);
-    return true;
-}
-
-template <uint32_t THREADS, typename Index>
-__device__ bool finish_monotone_indices(TopkSelectArgs a, unsigned length, bool increasing,
-                                               unsigned row = blockIdx.x) {
-    if (a.return_value || a.sorted_value || a.sorted_index) return false;
-    const unsigned t = threadIdx.x, lane = t & 31u;
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    if ((reinterpret_cast<uintptr_t>(scores) & 15u) != 0) return false;
-    bool invalid = false;
-    const unsigned full = length / (4u * THREADS) * (4u * THREADS);
-    for (unsigned tile = 0; tile < length; tile += 4u * THREADS) {
-        const unsigned start = tile + 4u * t;
-        const bool full_tile = tile < full;
-        const uint4 v = full_tile ? *reinterpret_cast<const uint4*>(scores + start)
-                                  : load4(scores, start, length);
-        const unsigned bits[4] = {v.x, v.y, v.z, v.w};
-        const unsigned previous_lane = __shfl_up_sync(0xffffffffu, v.w, 1);
-        unsigned previous = lane == 0u && start && start < length ? scores[start - 1u] : previous_lane;
-    #pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (full_tile || start + j < length) {
-                const unsigned key = ordered_key_from_bits(bits[j]);
-                const unsigned prior_key = ordered_key_from_bits(previous);
-                invalid |= is_nan_bits(bits[j]) ||
-                    ((start + j) && (increasing ? key < prior_key : key > prior_key));
-                previous = bits[j];
-            }
-        }
-    }
-    if (__syncthreads_or(invalid)) return false;
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    const unsigned first = increasing ? length - a.topk : 0u;
-    for (unsigned j = t; j < a.topk; j += THREADS) out[j] = Index(first + j) + offset;
-    return true;
-}
-
-template <uint32_t THREADS, typename Index, bool FAST_WARP_WRITE = false>
-__device__ bool finish_sparse_positive_row(TopkSelectArgs a, unsigned length, unsigned* columns,
-                                                 unsigned row = blockIdx.x) {
-    if (a.topk > 4096u || a.return_value || a.sorted_index || a.sorted_value) return false;
-    const unsigned t = threadIdx.x;
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-    const unsigned full = length / (4 * THREADS) * (4 * THREADS);
-    __shared__ unsigned positives;
-    if (t == 0) positives = 0;
-    __syncthreads();
-    unsigned magnitude = 0;
-    for (unsigned tile = 0; tile < length; tile += 4 * THREADS) {
-        const unsigned start = tile + 4 * t;
-        const bool full_tile = tile < full;
-        const uint4 words = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + start)
-                                                : load4(scores, start, length);
-        const unsigned bits[] = {words.x, words.y, words.z, words.w};
-        unsigned mask = 0;
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            if (full_tile || start + j < length) {
-                magnitude = max(magnitude, bits[j] & 0x7fffffffu);
-                mask |= unsigned(bits[j] && bits[j] <= 0x7f800000u) << j;
-            }
-        }
-        if constexpr (FAST_WARP_WRITE) {
-            const unsigned active = __ballot_sync(0xffffffffu, mask != 0u);
-            if (!active) continue;
-            if (!__any_sync(0xffffffffu, (mask & (mask - 1u)) != 0u)) {
-                const unsigned lane = t & 31u;
-                unsigned base = 0;
-                if (!lane) base = atomicAdd(&positives, unsigned(__popc(active)));
-                base = __shfl_sync(0xffffffffu, base, 0);
-                const unsigned position = base + unsigned(__popc(active & ((1u << lane) - 1u)));
-                if (mask && position < a.topk) columns[position] = start + unsigned(__ffs(mask) - 1);
-                continue;
-            }
-        } else if (!__any_sync(0xffffffffu, mask)) {
-            continue;
-        }
-        const uint4 slots = reserve_sample(&positives, mask);
-        const unsigned pos[] = {slots.x, slots.y, slots.z, slots.w};
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-            if ((mask & (1u << j)) && pos[j] < a.topk) columns[pos[j]] = start + j;
-    }
-    if (__syncthreads_or(magnitude > 0x7f800000u)) return false;
-    const bool all_zero = !__syncthreads_or(magnitude != 0);
-    if (!all_zero && positives != a.topk) return false;
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    for (unsigned j = t; j < a.topk; j += THREADS)
-        out[j] = Index(all_zero ? j : columns[j]) + offset;
-    return true;
-}
-
-template <uint32_t THREADS, typename Index>
-__device__ bool finish_stream_narrow_mantissa(TopkSelectArgs a, unsigned length, unsigned* digits) {
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(blockIdx.x) * a.stride_input_batch;
-    __shared__ NarrowRankState<THREADS> rank;
-    return finish_narrow_indices<THREADS, Index,true>(a, rank, scores, blockIdx.x, length, digits);
-}
-
-template <uint32_t THREADS, bool CHECK_ORDER = false, bool CHECK_MAXIMUM_FP32 = false>
-__device__ StreamSamplePolicy inspect_stream_sample(TopkSelectArgs a, unsigned length) {
-    if (length <= a.topk || length > a.vocab_size) return baseline_range;
-    __shared__ StreamSamplePolicy chosen;
-    const unsigned t = threadIdx.x;
-    if (t < 32u) {
-        const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(blockIdx.x) * a.stride_input_batch;
-        const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-        const unsigned bits = scores[(uint64_t(length) * (2u * t + 1u)) >> 6];
-        const unsigned zeros = __popc(__ballot_sync(0xffffffffu, (bits & 0x7fffffffu) == 0));
-        const bool tiny = bits > 0u && bits < TINY_POSITIVE_LIMIT;
-        const bool large = bits >= TINY_POSITIVE_LIMIT && bits <= 0x7f800000u;
-        const unsigned n = __popc(__ballot_sync(0xffffffffu, tiny));
-        const bool have_large = __any_sync(0xffffffffu, large);
-        const bool distant_negative = __any_sync(0xffffffffu, bits > 0xb7800000u && bits <= 0xff800000u);
-        const unsigned small_negative = __popc(__ballot_sync(0xffffffffu,
-            bits > 0x80000000u && bits <= 0xb7800000u));
-        const unsigned first = __shfl_sync(0xffffffffu, bits, 0);
-        const unsigned mantissa_group = first & ~4095u;
-        const bool narrow = mantissa_group >= 0x00800000u && mantissa_group < 0x7f800000u &&
-            __all_sync(0xffffffffu, (bits & ~4095u) == mantissa_group) &&
-            __any_sync(0xffffffffu, bits != first);
-        const bool maximum_fp32 = CHECK_MAXIMUM_FP32 && sample_has_maximum_fp32(bits, length, a.topk);
-        bool increasing = false, decreasing = false;
-        if constexpr (CHECK_ORDER) {
-            const unsigned key = ordered_key_from_bits(bits);
-            const unsigned prev = __shfl_up_sync(0xffffffffu, key, 1);
-            increasing = __all_sync(0xffffffffu, !is_nan_bits(bits) && (!t || key > prev));
-            decreasing = __all_sync(0xffffffffu, !is_nan_bits(bits) && (!t || key < prev));
-        }
-        if (t == 0) {
-            if (maximum_fp32) chosen = maximum_fp32_range;
-            else if (increasing) chosen = increasing_order;
-            else if (decreasing) chosen = decreasing_order;
-            else if (zeros >= 24u) chosen = sparse_positive_range;
-            else if (narrow) chosen = narrow_mantissa_range;
-            else if (small_negative >= 20u && have_large) chosen = near_zero_range;
-            else if (aligned && n >= 2u && (have_large || distant_negative)) chosen = separated_positive_range;
-            else chosen = baseline_range;
-        }
-    }
-    __syncthreads();
-    return chosen;
-}
-
-template <uint32_t THREADS, typename Index>
-__device__ bool finish_maximum_fp32_values(TopkSelectArgs a, unsigned length, unsigned* columns) {
-    if (a.topk > 2048u || a.return_value || a.sorted_value || a.sorted_index) return false;
-    constexpr unsigned infinity = 0x7f800000u, max_finite = 0x7f7fffffu;
-    const unsigned t = threadIdx.x, row = blockIdx.x;
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    __shared__ unsigned inf_count, max_count;
-    if (t == 0) inf_count = max_count = 0;
-    __syncthreads();
-    const unsigned full = length / (4u * THREADS) * (4u * THREADS);
-    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-    unsigned magnitude = 0;
-    for (unsigned tile = 0; tile < length; tile += 4u * THREADS) {
-        const unsigned start = tile + 4u * t;
-        const bool full_tile = tile < full;
-        const uint4 v = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + start)
-                                            : load4(scores, start, length);
-        const unsigned bits[4] = {v.x,v.y,v.z,v.w};
-        unsigned inf = 0, max_value = 0;
-    #pragma unroll
-        for (unsigned j = 0; j < 4u; ++j) {
-            if (full_tile || start + j < length) {
-                magnitude = max(magnitude, bits[j] & 0x7fffffffu);
-                inf |= unsigned(bits[j] == infinity) << j;
-                max_value |= unsigned(bits[j] == max_finite) << j;
-            }
-        }
-        if (__any_sync(0xffffffffu, inf)) {
-            const uint4 slots = reserve_sample(&inf_count, inf);
-            const unsigned pos[4] = {slots.x, slots.y, slots.z, slots.w};
-        #pragma unroll
-            for (unsigned j = 0; j < 4u; ++j)
-                if ((inf & (1u<<j)) && pos[j] < a.topk) columns[pos[j]] = start+j;
-        }
-        if (__any_sync(0xffffffffu, max_value)) {
-            const uint4 slots = reserve_sample(&max_count, max_value);
-            const unsigned pos[4] = {slots.x, slots.y, slots.z, slots.w};
-        #pragma unroll
-            for (unsigned j = 0; j < 4u; ++j)
-                if ((max_value & (1u<<j)) && pos[j] < a.topk) columns[a.topk+pos[j]] = start+j;
-        }
-    }
-    if (__syncthreads_or(magnitude > infinity) || inf_count + max_count < a.topk) return false;
-    const unsigned first = min(a.topk, inf_count);
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    for (unsigned i = t; i < a.topk; i += THREADS) {
-        const unsigned column = i < first ? columns[i] : columns[a.topk+i-first];
-        out[i] = Index(column) + offset;
-    }
-    return true;
-}
-
-template <uint32_t THREADS, typename Index, bool POSITIVE = false, bool REGISTER_CANDIDATES = false>
-__device__ bool finish_stream_near_zero_row(TopkSelectArgs a, unsigned length,
-                                                    unsigned* histogram, Shared<THREADS>* rank_state = nullptr,
-                                                    float positive_margin = REGISTER_CANDIDATES ? 0.98f : 0.875f,
-                                                    unsigned row = blockIdx.x) {
-    constexpr unsigned WARPS = THREADS / 32;
-    constexpr unsigned capacity = 4096u - BINS;
-    constexpr unsigned samples = 256u, sample_warps = samples / 32u;
-    const unsigned t = threadIdx.x, lane = t & 31u;
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    __shared__ unsigned first[sample_warps], count, greater, equal;
-    unsigned floor;
-    if constexpr (POSITIVE) {
-        if (t < samples) {
-            const unsigned bits = scores[(uint64_t(length) * (2u * t + 1u)) / (2u * samples)];
-            const unsigned peak = __reduce_max_sync(0xffffffffu, bits < TINY_POSITIVE_LIMIT ? bits : 0u);
-            if (lane == 0) first[t >> 5] = peak;
-        }
-        if (t == 0) count = 0;
-        __syncthreads();
-        const unsigned peak = __reduce_max_sync(0xffffffffu, lane < sample_warps ? first[lane] : 0u);
-        floor = __float_as_uint(__uint_as_float(peak) * positive_margin);
-        if (!floor) return false;
-    } else {
-        __shared__ unsigned second[sample_warps];
-        if (t < samples) {
-            const unsigned bits = scores[(uint64_t(length) * (2u * t + 1u)) / (2u * samples)];
-            const unsigned absolute = bits & 0x7fffffffu;
-            const unsigned value = (bits >> 31) && absolute && absolute <= 0x37800000u ? absolute : 0xffffffffu;
-            const unsigned low = __reduce_min_sync(0xffffffffu, value);
-            const unsigned next = __reduce_min_sync(0xffffffffu, value > low ? value : 0xffffffffu);
-            if (lane == 0) {
-                first[t >> 5] = low;
-                second[t >> 5] = next;
-            }
-        }
-        if (t == 0) count = 0;
-        __syncthreads();
-        const unsigned sample_low = lane < sample_warps ? first[lane] : 0xffffffffu;
-        const unsigned smallest = __reduce_min_sync(0xffffffffu, sample_low);
-        floor = __reduce_min_sync(0xffffffffu,
-            lane >= sample_warps ? 0xffffffffu : sample_low > smallest ? sample_low : second[lane]);
-        if (floor > 0x37800000u) return false;
-    }
-    auto* columns = histogram + BINS;
-    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
-    const unsigned full = length / (4 * THREADS) * (4 * THREADS);
-    bool nan = false;
-    auto append = [&](uint4 words, unsigned start, bool full_tile) {
-        const unsigned bits[] = {words.x, words.y, words.z, words.w};
-        unsigned mask = 0;
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) {
-            if (full_tile || start + j < length) {
-                nan |= is_nan_bits(bits[j]);
-                const bool keep = POSITIVE ? bits[j] >= floor && bits[j] <= 0x7f800000u
-                                           : bits[j] <= 0x7f800000u || bits[j] <= (0x80000000u | floor);
-                mask |= unsigned(keep) << j;
-            }
-        }
-        if constexpr (POSITIVE && REGISTER_CANDIDATES) {
-            const unsigned active = __ballot_sync(0xffffffffu, mask != 0);
-            if (!active) return;
-            if (!__any_sync(0xffffffffu, (mask & (mask - 1u)) != 0)) {
-                unsigned first_slot = 0;
-                if (!lane) first_slot = atomicAdd(&count, unsigned(__popc(active)));
-                first_slot = __shfl_sync(0xffffffffu, first_slot, 0);
-                const unsigned slot = first_slot + unsigned(__popc(active & ((1u << lane) - 1u)));
-                if (mask && slot < capacity) columns[slot] = start + unsigned(__ffs(mask) - 1);
-                return;
-            }
-        } else if (!__any_sync(0xffffffffu, mask)) {
-            return;
-        }
-        const uint4 slots = reserve_sample(&count, mask);
-        const unsigned pos[] = {slots.x,slots.y,slots.z,slots.w};
-    #pragma unroll
-        for (unsigned j = 0; j < 4; ++j)
-            if ((mask & (1u << j)) && pos[j] < capacity) columns[pos[j]] = start + j;
-    };
-    unsigned tile = 0;
-    if constexpr (POSITIVE && REGISTER_CANDIDATES) {
-        if (aligned) {
-            for (; tile + 4u * THREADS < full; tile += 8u * THREADS) {
-                const unsigned first = tile + 4u * t, second = first + 4u * THREADS;
-                uint4 head{}, tail{};
-                load_global_pair(scores + first, scores + second, head, tail);
-                append(head, first, true);
-                append(tail, second, true);
-            }
-        }
-    }
-    for (; tile < length; tile += 4u * THREADS) {
-        const unsigned first = tile + 4u * t;
-        const bool full_tile = tile < full;
-        const uint4 words = full_tile && aligned ? *reinterpret_cast<const uint4*>(scores + first)
-                                                : load4(scores, first, length);
-        append(words, first, full_tile);
-    }
-    if (__syncthreads_or(nan)) return false;
-    const unsigned total = count;
-    if (!candidate_count_valid(total,a.topk,capacity)) return false;
-    if constexpr (REGISTER_CANDIDATES) {
-        sample_select_direct<THREADS, Index, 4096, false, true, false, false, true>(
-            a, *rank_state, total, reinterpret_cast<const uint2*>(columns), row);
-        return true;
-    }
-    __shared__ unsigned warps[WARPS], threshold, above, tied;
-    struct HistogramView {
-        unsigned* hist;
-        unsigned* warps;
-        unsigned& threshold;
-        unsigned& above;
-        unsigned& equal;
-    };
-    HistogramView rank{histogram,warps,threshold,above,tied};
-    unsigned prefix = 0, mask = 0, remain = a.topk;
-    bool whole = false;
-    if (t == 0) greater = equal = 0;
-    for (int shift = 24; shift >= 0 && !whole; shift -= 8) {
-        for (unsigned i = t; i < BINS; i += THREADS) histogram[i] = 0;
-        __syncthreads();
-        for (unsigned i = t; i < total; i += THREADS) {
-            const unsigned key = ordered_key_from_bits(scores[columns[i]]);
-            if ((key & mask) == prefix) atomicAdd(histogram + ((key >> shift) & 255u),1u);
-        }
-        __syncthreads();
-        select_hist<THREADS, BINS>(rank,remain);
-        remain -= above;
-        prefix |= threshold << shift;
-        mask |= 255u << shift;
-        whole = remain == tied;
-        __syncthreads();
-    }
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    for (unsigned tile = 0; tile < total; tile += THREADS) {
-        const unsigned i = tile + t;
-        const unsigned column = i < total ? columns[i] : 0u;
-        const unsigned key = i < total ? ordered_key_from_bits(scores[column]) & mask : 0u;
-        const bool high = i < total && key > prefix, tie = i < total && key == prefix;
-        if (!__any_sync(0xffffffffu,high || tie)) continue;
-        const uint2 slot = reserve_vector(&greater,&equal,unsigned(high),unsigned(tie));
-        if (high) out[slot.x] = Index(column) + offset;
-        if (tie && (whole || slot.y < remain)) out[a.topk - remain + slot.y] = Index(column) + offset;
-    }
-    return true;
 }
 
 template <uint32_t THREADS, bool SINGLE_WARP = false>
@@ -1096,12 +557,252 @@ __device__ void select_stream_rank_grouped(StreamingHistogram<THREADS>& histogra
     __syncthreads();
 }
 
-template <uint32_t THREADS, typename Index, bool DIRECT, bool LOCAL_ZERO = false, bool AGGREGATE_VECTOR = false,
+template <uint32_t THREADS, typename Index>
+__device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, StreamingHistogram<THREADS>& h,
+                                      uint2* cold_pairs, unsigned& sm_write, unsigned& sm_count,
+                                      unsigned (&sm_min)[THREADS / 32], unsigned (&sm_max)[THREADS / 32],
+                                      const unsigned* scores, Index* out, unsigned len, int offset,
+                                      uint2 bounds, unsigned population, unsigned remaining, unsigned row,
+                                      unsigned initial_write = 0u, unsigned initial_prev_hi = 0xffffffffu) {
+    constexpr unsigned WARPS = THREADS / 32, CAP_COLD = 2048u, S_ITERS = 1024u / THREADS;
+    const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
+    unsigned previous_hi = initial_prev_hi;
+    if (t == 0) sm_write = initial_write;
+    __syncthreads();
+    if (initial_prev_hi == 0xffffffffu && remaining > 1u && remaining <= 256u && population > CAP_COLD && bounds.y - bounds.x > 1u) {
+        const unsigned higher = a.topk - remaining;
+        unsigned sk[S_ITERS], sv = 0u, s_lo = 0xffffffffu, s_hi = 0u;
+        bool sok[S_ITERS];
+    #pragma unroll
+        for (unsigned it = 0; it < S_ITERS; ++it) {
+            const unsigned idx = t + it * THREADS;
+            const unsigned k = ordered_key_from_bits(scores[unsigned((uint64_t(idx) * len) >> 10)]);
+            const bool ok = k >= bounds.x && k < bounds.y;
+            sok[it] = ok; sk[it] = k;
+            if (ok) { ++sv; s_lo = min(s_lo, k); s_hi = max(s_hi, k); }
+        }
+        s_lo = __reduce_min_sync(0xffffffffu, s_lo); s_hi = __reduce_max_sync(0xffffffffu, s_hi);
+        sv = __reduce_add_sync(0xffffffffu, sv);
+        if (lane == 0) { sm_min[warp] = s_lo; sm_max[warp] = s_hi; h.warps[warp] = sv; }
+        __syncthreads();
+        const unsigned glo = __reduce_min_sync(0xffffffffu, lane < WARPS ? sm_min[lane] : 0xffffffffu);
+        const unsigned ghi = __reduce_max_sync(0xffffffffu, lane < WARPS ? sm_max[lane] : 0u);
+        const unsigned gcnt = __reduce_add_sync(0xffffffffu, lane < WARPS ? h.warps[lane] : 0u);
+        if (gcnt >= 32u && ghi > glo) {
+            const unsigned s_span = ghi - glo, s_sh = s_span > 1u ? unsigned(max(0, 20 - __clz(s_span - 1u))) : 0u;
+            for (unsigned b = t; b < 4096u; b += THREADS) h.hist[b] = 0u;
+            if (t == 0) sm_count = 0u;
+            __syncthreads();
+        #pragma unroll
+            for (unsigned it = 0; it < S_ITERS; ++it)
+                if (sok[it]) atomicAdd(h.hist + ((sk[it] - glo) >> s_sh), 1u);
+            __syncthreads();
+            const unsigned s_rank = min(gcnt, max(unsigned((uint64_t(remaining) * gcnt * 3u) / (population * 2u)) + 6u, 8u));
+            select_stream_rank_grouped<THREADS, true>(h, s_rank);
+            const unsigned cut = glo + (h.threshold << s_sh);
+            __syncthreads();
+            const auto process_vec = [&](uint4 v, unsigned start, bool full_vec) {
+                const unsigned vals[4] = {v.x, v.y, v.z, v.w}; unsigned keys[4], gm = 0u, em = 0u;
+            #pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    const bool valid = full_vec || (start + j < len);
+                    keys[j] = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                    gm |= unsigned(valid && keys[j] >= bounds.y) << j;
+                    em |= unsigned(valid && keys[j] >= cut && keys[j] < bounds.y) << j;
+                }
+                if (__any_sync(0xffffffffu, gm)) {
+                    const uint4 pos = reserve_sample(&sm_write, gm); const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                #pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) if (((gm >> j) & 1u) && slots[j] < a.topk) out[slots[j]] = Index(start + j) + offset;
+                }
+                if (__any_sync(0xffffffffu, em)) {
+                    const uint4 pos = reserve_sample(&sm_count, em); const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                #pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) if (((em >> j) & 1u) && slots[j] < CAP_COLD) cold_pairs[slots[j]] = {keys[j], start + j};
+                }
+            };
+            const unsigned full = len / (THREADS * 4u) * (THREADS * 4u);
+            unsigned base = 0u;
+            if (aligned) {
+                for (; base + THREADS * 4u < full; base += THREADS * 8u) {
+                    const unsigned first = base + t * 4u, second = first + THREADS * 4u;
+                    uint4 u{}, v{};
+                    load_global_pair(scores + first, scores + second, u, v);
+                    process_vec(u, first, true);
+                    process_vec(v, second, true);
+                }
+            }
+            for (; base < len; base += THREADS * 4u) {
+                const unsigned start = base + t * 4u; const bool full_vec = base < full;
+                const uint4 v = full_vec ? (aligned ? *reinterpret_cast<const uint4*>(scores + start)
+                                                    : uint4{scores[start], scores[start + 1], scores[start + 2], scores[start + 3]})
+                                         : load4(scores, start, len);
+                process_vec(v, start, full_vec);
+            }
+            __syncthreads();
+            const unsigned staged = sm_count;
+            if (staged >= remaining && staged <= CAP_COLD) {
+                if (staged == remaining) {
+                    for (unsigned i = t; i < staged; i += THREADS) out[higher + i] = Index(cold_pairs[i].y) + offset;
+                } else {
+                    auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
+                    if (staged <= 1024u)
+                        sample_select_direct<THREADS, Index, 1024u, false, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                    else
+                        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                }
+                return;
+            }
+            previous_hi = bounds.y;
+            if (staged > CAP_COLD) { bounds.x = max(bounds.x, cut); population = staged; }
+            __syncthreads();
+        }
+    }
+    for (unsigned pass = 0;; ++pass) {
+        const unsigned span = bounds.y - bounds.x, higher = a.topk - remaining;
+        const bool whole = remaining == population, emit_ties = whole || span <= 1u;
+        const bool single_max = !emit_ties && remaining == 1u;
+        const bool stage = !emit_ties && !single_max && population <= CAP_COLD;
+        const unsigned digit_shift = span > 1u ? unsigned(max(0, 20 - __clz(span - 1u))) : 0u;
+        if (!emit_ties && !single_max && !stage)
+            for (unsigned bin = t; bin < 4096u; bin += THREADS) h.hist[bin] = 0u;
+        if (t == 0) sm_count = 0u;
+        __syncthreads();
+        bool ties_full = false;
+        unsigned bin_min = 0xffffffffu, bin_max = 0u, max_col = 0xffffffffu, run_bin = 0xffffffffu, run_cnt = 0u;
+        const unsigned full = len / (THREADS * 4u) * (THREADS * 4u);
+        for (unsigned base = 0; base < len; base += THREADS * 4u) {
+            if (emit_ties && !whole && (higher == 0u || bounds.y >= previous_hi)) {
+                const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? *static_cast<const volatile unsigned*>(&sm_count) : 0u, 0);
+                if (cur >= remaining) break;
+            }
+            const unsigned start = base + t * 4u;
+            const bool full_vec = base < full;
+            const uint4 v = full_vec ? (aligned ? *reinterpret_cast<const uint4*>(scores + start)
+                                                : uint4{scores[start], scores[start + 1], scores[start + 2], scores[start + 3]})
+                                     : load4(scores, start, len);
+            const unsigned vals[4] = {v.x, v.y, v.z, v.w};
+            unsigned keys[4], gm = 0u, em = 0u;
+        #pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const bool valid = full_vec || (start + j < len);
+                keys[j] = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                const bool is_gt = valid && keys[j] >= bounds.y && keys[j] < previous_hi;
+                const bool is_eq = valid && keys[j] >= bounds.x && keys[j] < bounds.y;
+                gm |= unsigned(is_gt) << j; em |= unsigned(is_eq) << j;
+                if (single_max && is_eq) {
+                    if (max_col == 0xffffffffu || keys[j] > bin_max) { bin_max = keys[j]; max_col = start + j; }
+                } else if (!emit_ties && !single_max && !stage && is_eq) {
+                    bin_min = min(bin_min, keys[j]); bin_max = max(bin_max, keys[j]);
+                    const unsigned rb = (keys[j] - bounds.x) >> digit_shift;
+                    if (rb == run_bin) { ++run_cnt; }
+                    else { if (run_cnt) atomicAdd(h.hist + run_bin, run_cnt); run_bin = rb; run_cnt = 1u; }
+                }
+            }
+            if (__any_sync(0xffffffffu, gm)) {
+                const uint4 pos = reserve_sample(&sm_write, gm);
+                const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+            #pragma unroll
+                for (unsigned j = 0; j < 4u; ++j)
+                    if (((gm >> j) & 1u) && slots[j] < a.topk) out[slots[j]] = Index(start + j) + offset;
+            }
+            if (stage) {
+                if (__any_sync(0xffffffffu, em)) {
+                    const uint4 pos = reserve_sample(&sm_count, em);
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                #pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j)
+                        if (((em >> j) & 1u) && slots[j] < CAP_COLD) cold_pairs[slots[j]] = {keys[j], start + j};
+                }
+            } else if (emit_ties) {
+                if (whole) {
+                    if (__any_sync(0xffffffffu, em)) {
+                        const uint4 pos = reserve_sample(&sm_count, em);
+                        const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                    #pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j)
+                            if (((em >> j) & 1u) && higher + slots[j] < a.topk) out[higher + slots[j]] = Index(start + j) + offset;
+                    }
+                } else if (!ties_full) {
+                    const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? *static_cast<const volatile unsigned*>(&sm_count) : 0u, 0);
+                    if (cur >= remaining) { ties_full = true; }
+                    else if (__any_sync(0xffffffffu, em)) {
+                        const uint4 pos = reserve_sample(&sm_count, em);
+                        const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                    #pragma unroll
+                        for (unsigned j = 0; j < 4u; ++j)
+                            if ((em >> j) & 1u) {
+                                if (slots[j] < remaining) out[higher + slots[j]] = Index(start + j) + offset;
+                                if (slots[j] + 1u >= remaining) ties_full = true;
+                            }
+                    }
+                }
+            }
+        }
+        if (single_max) {
+            const unsigned wmax = __reduce_max_sync(0xffffffffu, max_col != 0xffffffffu ? bin_max : 0u);
+            const unsigned win_mask = __ballot_sync(0xffffffffu, max_col != 0xffffffffu && bin_max == wmax);
+            const unsigned wcol = win_mask ? __shfl_sync(0xffffffffu, max_col, unsigned(__ffs(win_mask) - 1)) : 0xffffffffu;
+            if (lane == 0) { sm_max[warp] = wmax; sm_min[warp] = wcol; }
+            __syncthreads();
+            if (warp == 0) {
+                const bool ok = lane < WARPS && sm_min[lane] != 0xffffffffu;
+                const unsigned gmax = __reduce_max_sync(0xffffffffu, ok ? sm_max[lane] : 0u);
+                const unsigned gmask = __ballot_sync(0xffffffffu, ok && sm_max[lane] == gmax);
+                const unsigned gcol = gmask ? __shfl_sync(0xffffffffu, sm_min[lane], unsigned(__ffs(gmask) - 1)) : 0u;
+                if (lane == 0 && higher < a.topk) out[higher] = Index(gcol) + offset;
+            }
+            return;
+        }
+        if (!emit_ties && !stage) {
+            const unsigned active_flush = __ballot_sync(0xffffffffu, run_cnt != 0u);
+            if (active_flush) {
+                const unsigned l0 = unsigned(__ffs(active_flush) - 1), b0 = __shfl_sync(0xffffffffu, run_bin, l0);
+                if (__all_sync(0xffffffffu, run_cnt == 0u || run_bin == b0)) {
+                    const unsigned wsum = __reduce_add_sync(0xffffffffu, run_cnt);
+                    if (lane == l0) atomicAdd(h.hist + b0, wsum);
+                } else if (run_cnt) { atomicAdd(h.hist + run_bin, run_cnt); }
+            }
+        }
+        __syncthreads();
+        if (emit_ties) return;
+        if (stage) break;
+        bin_min = __reduce_min_sync(0xffffffffu, bin_min); bin_max = __reduce_max_sync(0xffffffffu, bin_max);
+        if (lane == 0) { sm_min[warp] = bin_min; sm_max[warp] = bin_max; }
+        __syncthreads();
+        const unsigned actual_min = __reduce_min_sync(0xffffffffu, lane < WARPS ? sm_min[lane] : 0xffffffffu);
+        const unsigned actual_max = __reduce_max_sync(0xffffffffu, lane < WARPS ? sm_max[lane] : 0u);
+        if (actual_min == actual_max) {
+            const unsigned next_hi = actual_min < 0xffffffffu ? actual_min + 1u : actual_min;
+            previous_hi = next_hi; bounds.x = actual_min; bounds.y = next_hi;
+            __syncthreads(); continue;
+        }
+        select_stream_rank_grouped<THREADS, true>(h, remaining);
+        const unsigned digit = h.threshold;
+        remaining -= h.above; population = h.equal; previous_hi = bounds.y;
+        bounds.x += digit << digit_shift;
+        bounds.y = bounds.x + min(previous_hi - bounds.x, 1u << digit_shift);
+        if (actual_min <= actual_max) {
+            bounds.x = max(bounds.x, actual_min);
+            if (actual_max < 0xffffffffu) bounds.y = min(bounds.y, actual_max + 1u);
+        }
+        __syncthreads();
+    }
+    const unsigned higher = a.topk - remaining;
+    if (remaining == population) {
+        for (unsigned i = t; i < population; i += THREADS) out[higher + i] = Index(cold_pairs[i].y) + offset;
+    } else {
+        auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
+        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, false, true>(selection, s, population, cold_pairs, row);
+    }
+}
+
+template <uint32_t THREADS, typename Index, bool DIRECT,
          bool GROUP_RANK = false, bool FAST_GROUP_RANK = GROUP_RANK, bool PAIR_RESERVATION = false,
-         bool RANGED = false, bool PROVE_RANK = false>
+         bool DEFER_OVERFLOW = true>
 __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
-                                       StreamingHistogram<THREADS>& coarse_hist, unsigned row = blockIdx.x) {
-    static_assert(!RANGED || (DIRECT && !LOCAL_ZERO));
+                                StreamingHistogram<THREADS>& coarse_hist, unsigned row = blockIdx.x) {
     const unsigned t = threadIdx.x;
     const int end = a.end_ptr ? a.end_ptr[row] : int(a.vocab_size);
     if (end < 0 || unsigned(end) > a.vocab_size) {
@@ -1126,256 +827,105 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
         return;
     }
     for (unsigned b = t; b < 4096; b += THREADS) coarse_hist.hist[b] = 0;
-    if constexpr (!DIRECT) {
-        if (!t) s.write = s.count = 0;
-    }
-    if constexpr (RANGED) {
-        if (t < 32) {
-            const unsigned sample_bits = scores[(uint64_t(2u * t + 1u) * len) >> 6];
-            unsigned key = ordered_key_from_bits(sample_bits);
-            const unsigned highest_tiny = __reduce_max_sync(0xffffffffu,
-                sample_bits && sample_bits < TINY_POSITIVE_LIMIT ? key : 0u);
-            const bool have_large = __any_sync(0xffffffffu,
-                sample_bits >= TINY_POSITIVE_LIMIT && sample_bits <= 0x7f800000u);
-        #pragma unroll
-            for (unsigned size=2; size<=32; size*=2) {
-            #pragma unroll
-                for (unsigned step=size/2; step; step/=2) {
-                    unsigned peer = __shfl_xor_sync(0xffffffffu,key,step);
-                    key = ((t & size) == 0) == ((t & step) == 0) ? min(key,peer) : max(key,peer);
-                }
-            }
-            const unsigned rank = min(31u, 2u + (48u*a.topk + len-1)/len);
-            const unsigned pivot = __shfl_sync(0xffffffffu,key,31u-rank);
-            const unsigned first = __reduce_min_sync(0xffffffffu,key>pivot ? key : 0xffffffffu);
-            const unsigned maximum = __shfl_sync(0xffffffffu,key,31);
-            const unsigned hi = have_large && highest_tiny > first ? highest_tiny : maximum;
-            if (!t) {
-                coarse_hist.threshold = pivot;
-                coarse_hist.above = min(first,0xfffffffeu);
-                coarse_hist.equal = hi > first ? unsigned(max(0, 21-__clz(hi-first))) : 0u;
-            }
-        }
-    }
     __syncthreads();
-    const unsigned pivot = RANGED ? coarse_hist.threshold : 0u;
-    const unsigned first = RANGED ? max(pivot + 1u, coarse_hist.above) : 0u;
-    const unsigned shift = RANGED ? coarse_hist.equal : 0u;
-    unsigned below = 0, at_pivot = 0, at_first = 0;
-    unsigned magnitude = 0, positive_zero = 0, negative_zero = 0;
+    unsigned magnitude = 0;
     auto count = [&](unsigned bits) {
         const unsigned absolute = bits & 0x7fffffffu;
         magnitude = max(magnitude, absolute);
-        if constexpr (RANGED) {
-            const unsigned key = ordered_key_from_bits(bits);
-            if (key <= pivot) {
-                below += key < pivot;
-                at_pivot += key == pivot;
-            } else if (key == first) {
-                ++at_first;
-            } else {
-                const unsigned bin = key < first ? 2u : 4u + min(4091u, (key - first - 1u) >> shift);
-                atomicAdd(&coarse_hist.hist[bin], 1u);
-            }
-            return;
-        }
-        if constexpr (LOCAL_ZERO) {
-            if (!absolute) {
-                negative_zero += bits >> 31;
-                positive_zero += 1u ^ (bits >> 31);
-                return;
-            }
-        }
-        atomicAdd(&coarse_hist.hist[stream_bin(bits)], 1u);
+        atomicAdd(&coarse_hist.hist[recover_bin(bits)], 1u);
     };
     const auto count_vector = [&](uint4 words) {
-        if constexpr (AGGREGATE_VECTOR) {
-            if constexpr (LOCAL_ZERO && GROUP_RANK) {
-                const bool zero = !(words.x & 0x7fffffffu) || !(words.y & 0x7fffffffu) ||
-                                  !(words.z & 0x7fffffffu) || !(words.w & 0x7fffffffu);
-                if (__all_sync(__activemask(), zero)) {
-                    count(words.x); count(words.y); count(words.z); count(words.w);
-                    return;
-                }
-            }
-            const uint4 bins{stream_bin(words.x), stream_bin(words.y), stream_bin(words.z), stream_bin(words.w)};
-            const unsigned magnitude_lo = max(words.x & 0x7fffffffu, words.y & 0x7fffffffu);
-            const unsigned magnitude_hi = max(words.z & 0x7fffffffu, words.w & 0x7fffffffu);
-            magnitude = max(magnitude, max(magnitude_lo, magnitude_hi));
-            const unsigned active = GROUP_RANK ? __activemask() : 0xffffffffu;
-            if (__all_sync(active, bins.x == bins.y && bins.x == bins.z && bins.x == bins.w)) {
-                const unsigned peers = __match_any_sync(active, bins.x);
-                if ((t & 31u) == unsigned(__ffs(peers) - 1))
-                    atomicAdd(&coarse_hist.hist[bins.x], 4u * __popc(peers));
-                return;
-            }
-            atomicAdd(&coarse_hist.hist[bins.x], 1u);
-            atomicAdd(&coarse_hist.hist[bins.y], 1u);
-            atomicAdd(&coarse_hist.hist[bins.z], 1u);
-            atomicAdd(&coarse_hist.hist[bins.w], 1u);
-        } else {
-            count(words.x); count(words.y); count(words.z); count(words.w);
-        }
+        count(words.x); count(words.y); count(words.z); count(words.w);
     };
-    if constexpr (RANGED) {
-        for (unsigned col = 4u * t; col + 3u < len; col += 4u * THREADS)
-            count_vector(*reinterpret_cast<const uint4*>(scores + col));
-    } else if constexpr (DIRECT) {
-        // Issue the next aligned vector load before updating this tile's counters.
-        constexpr unsigned STRIPE = 4 * THREADS;
-        unsigned col = 4 * t;
-        for (; col + STRIPE + 3 < len; col += 2 * STRIPE) {
-            const uint4 u = *reinterpret_cast<const uint4*>(scores + col);
-            const uint4 v = *reinterpret_cast<const uint4*>(scores + col + STRIPE);
-            count_vector(u);
-            count_vector(v);
-        }
-        if (col + 3 < len) {
-            const uint4 v = *reinterpret_cast<const uint4*>(scores + col);
-            count_vector(v);
-        }
-    } else {
-        for (unsigned col = 4 * t; col + 3 < len; col += 4 * THREADS) {
-            // The adaptive index-only layout guarantees a 16-byte aligned row.
-            const uint4 v = load4(scores, col, len);
-            count_vector(v);
-        }
+    // Issue the next aligned vector load before updating this tile's counters.
+    constexpr unsigned STRIPE = 4 * THREADS;
+    unsigned col = 4 * t;
+    for (; col + STRIPE + 3 < len; col += 2 * STRIPE) {
+        const uint4 u = *reinterpret_cast<const uint4*>(scores + col);
+        const uint4 v = *reinterpret_cast<const uint4*>(scores + col + STRIPE);
+        count_vector(u); count_vector(v);
     }
+    if (col + 3 < len) count_vector(*reinterpret_cast<const uint4*>(scores + col));
     if (t < (len & 3u)) count(scores[(len & ~3u) + t]);
-    if constexpr (LOCAL_ZERO) {
-        const unsigned negative = __reduce_add_sync(0xffffffffu, negative_zero);
-        const unsigned positive = __reduce_add_sync(0xffffffffu, positive_zero);
-        if ((t & 31u) == 0) {
-            if (negative) atomicAdd(&coarse_hist.hist[2047], negative);
-            if (positive) atomicAdd(&coarse_hist.hist[2048], positive);
-        }
-    }
     if (__syncthreads_or(magnitude > 0x7f800000u)) {
         reject_nan();
         return;
     }
-    if constexpr (RANGED) {
-        at_first = __reduce_add_sync(0xffffffffu, at_first);
-        below = __reduce_add_sync(0xffffffffu, below);
-        at_pivot = __reduce_add_sync(0xffffffffu, at_pivot);
-        if ((t & 31u) == 0) {
-            atomicAdd(&coarse_hist.hist[0], below);
-            atomicAdd(&coarse_hist.hist[1], at_pivot);
-            atomicAdd(&coarse_hist.hist[3], at_first);
-        }
-        __syncthreads();
-        if constexpr (PROVE_RANK) {
-            const unsigned below_pivot = coarse_hist.hist[0], at_pivot = coarse_hist.hist[1];
-            const unsigned above_pivot = len - below_pivot - at_pivot;
-            if (above_pivot == a.topk || above_pivot + at_pivot == a.topk) {
-                const unsigned cutoff = pivot + unsigned(above_pivot == a.topk);
-                __syncthreads();
-                if (!t) s.write = 0;
-                __syncthreads();
-                collect_paired_direct<THREADS, Index, false, true>(s, scores, out, len, {cutoff, cutoff}, offset);
-                return;
-            }
-        }
-        select_hist<THREADS, 4096>(coarse_hist, a.topk);
-    } else if (GROUP_RANK || (THREADS == 256 && a.vocab_size >= 32768 && a.vocab_size <= 65536)) {
+    if (GROUP_RANK) {
         select_stream_rank_grouped<THREADS, FAST_GROUP_RANK>(coarse_hist, a.topk);
     } else {
         select_hist<THREADS, 4096>(coarse_hist, a.topk);
     }
     const unsigned bin = coarse_hist.threshold;
-    uint2 bounds;
-    if constexpr (RANGED) {
-        bounds = bin == 0 ? uint2{0u, pivot} :
-                 bin == 1 ? uint2{pivot, pivot + 1u} :
-                 bin == 2 ? uint2{pivot + 1u, first} :
-                 bin == 3 ? uint2{first, first + 1u} :
-                 uint2{first + 1u + ((bin - 4u) << shift),
-                       bin == 4095 ? 0xffffffffu :
-                       unsigned(min(uint64_t(0xffffffffu), uint64_t(first) + 1u +
-                                    (uint64_t(bin - 3u) << shift)))};
-    } else {
-        bounds = stream_bounds(bin);
-    }
+    const uint2 bounds = recover_bounds(bin);
     unsigned population = coarse_hist.equal, remaining = a.topk - coarse_hist.above;
-    if constexpr (RANGED) {
-        if (bin == 1 && population == len) {
-            for (unsigned j = t; j < a.topk; j += THREADS) out[j] = Index(j) + offset;
-            return;
-        }
-    }
-    if (!RANGED && bin == 4095 && a.topk <= 4096) {
-        // Every lane retains the rank before this cold path reuses the
-        // histogram as a provisional index array.
-        __syncthreads();
-        if (finish_certified_infinity_indices<THREADS, Index>(a, scores, row, len, coarse_hist.hist)) return;
-    }
-    if constexpr (DIRECT) {
-        // All threads have copied the coarse rank before reusing its shared storage.
-        __syncthreads();
-        if (!t) s.write = s.count = 0;
-        __syncthreads();
-        if (population > CAP) {
-            finish_failed_interval<THREADS>(a, s, scores, out, len, offset, bounds, population, remaining);
-            return;
-        }
-        // The two zero-adjacent bins and saturated bins need integer endpoints.
-        const bool compare_float = RANGED ? bounds.x > 0x80000000u && bounds.y <= 0xff800000u :
-                                            bin != 0 && bin != 2047 && bin != 2048 && bin != 4095;
-        if (compare_float)
-            collect_paired_direct<THREADS, Index, true, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
-        else
-            collect_paired_direct<THREADS, Index, false, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
-        __syncthreads();
-    } else {
-        unsigned previous_hi = 0xffffffffu;
-        // Each oversized digit accounts for 8 more significant bits of the actual
-        // interval. s.write accumulates disjoint higher bands over successive passes.
-        for (unsigned pass = 0;; ++pass) {
-
-            if (pass == 0 && population <= CAP) {
-                collect_exact<THREADS, Index, false>(a, s, scores, out, len, bounds, true, offset);
-                __syncthreads();
-                break;
-            }
-            const unsigned span = bounds.y - bounds.x;
+    static_assert(DIRECT, "streaming_exact requires DIRECT=true");
+    // All threads have copied the coarse rank before reusing its shared storage.
+    __syncthreads();
+    if (!t) s.write = s.count = 0;
+    __syncthreads();
+    if (population > CAP) {
+        if (bounds.y - bounds.x <= 1u || remaining == population) {
+            const unsigned higher = a.topk - remaining;
+            const unsigned full = len / (THREADS * 4u) * (THREADS * 4u);
             const bool whole = remaining == population;
-            const bool emit_ties = whole || span == 1;
-            const bool stage = !emit_ties && population <= CAP;
-            const unsigned digit_shift = unsigned(max(0, 24 - __clz(span - 1u | 1u)));
-            for (unsigned bin = t; bin < BINS; bin += THREADS) s.hist[bin] = 0;
-            if (!t) s.count = 0;
-            __syncthreads();
-            for (unsigned col = t; col < len; col += THREADS) {
-                const unsigned key = ordered_key_from_bits(scores[col]);
-                if (key >= bounds.y && key < previous_hi) {
-                    out[atomicAdd(&s.write, 1u)] = Index(col) + offset;
-                } else if (key >= bounds.x && key < bounds.y) {
-                    if (emit_ties || stage) {
-                        const unsigned slot = atomicAdd(&s.count, 1u);
-                        if (stage) {
-                            s.keys[slot] = key;
-                            s.indices[slot] = col;
-                        } else if (slot < remaining) {
-                            out[a.topk - remaining + slot] = Index(col) + offset;
-                        }
-                    } else {
-                        atomicAdd(&s.hist[(key - bounds.x) >> digit_shift], 1u);
-                    }
+            for (unsigned base = 0; base < len; base += THREADS * 4u) {
+                if (!whole && higher == 0u) {
+                    const unsigned cur = __shfl_sync(0xffffffffu, (t & 31u) == 0 ? *static_cast<const volatile unsigned*>(&s.count) : 0u, 0);
+                    if (cur >= remaining) break;
+                }
+                const unsigned start = base + t * 4u;
+                const bool full_vec = base < full;
+                const uint4 v = full_vec ? *reinterpret_cast<const uint4*>(scores + start) : load4(scores, start, len);
+                const unsigned vals[4] = {v.x, v.y, v.z, v.w};
+                unsigned gm = 0u, em = 0u;
+            #pragma unroll
+                for (unsigned j = 0; j < 4u; ++j) {
+                    const bool valid = full_vec || (start + j < len);
+                    const unsigned key = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                    gm |= unsigned(valid && key >= bounds.y) << j;
+                    em |= unsigned(valid && key >= bounds.x && key < bounds.y) << j;
+                }
+                if (__any_sync(0xffffffffu, gm)) {
+                    const uint4 pos = reserve_sample(&s.write, gm);
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                #pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j)
+                        if (((gm >> j) & 1u) && slots[j] < a.topk) out[slots[j]] = Index(start + j) + offset;
+                }
+                if (__any_sync(0xffffffffu, em)) {
+                    const uint4 pos = reserve_sample(&s.count, em);
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                #pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j)
+                        if (((em >> j) & 1u) && slots[j] < remaining) out[higher + slots[j]] = Index(start + j) + offset;
                 }
             }
-            __syncthreads();
-            if (emit_ties) return;
-            if (stage) break;
-            select_hist<THREADS, BINS>(s, remaining);
-            const unsigned digit = s.threshold;
-            remaining -= s.above;
-            population = s.equal;
-            previous_hi = bounds.y;
-            bounds.x += digit << digit_shift;
-            bounds.y = bounds.x + min(previous_hi - bounds.x, 1u << digit_shift);
-            __syncthreads();
+            return;
         }
+        if constexpr (DEFER_OVERFLOW) {
+            if (a.ppu_workspace) {
+                if (t == 0) {
+                    auto* flags = static_cast<unsigned*>(a.ppu_workspace);
+                    auto* m = flags + a.batch_size + uint64_t(row) * 4u;
+                    m[0] = bounds.x;
+                    m[1] = bounds.y;
+                    m[2] = population;
+                    m[3] = remaining;
+                    flags[row] = 1u;
+                }
+                return;
+            }
+        }
+        return;
     }
+    // The zero, zero-adjacent, and saturated bins need integer endpoints.
+    const bool compare_float = (bin > 0u && bin < 2046u) || (bin > 2049u && bin < 4095u);
+    if (compare_float)
+        collect_paired_direct<THREADS, Index, true, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
+    else
+        collect_paired_direct<THREADS, Index, false, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
+    __syncthreads();
     const unsigned higher = a.topk - remaining;
     if (remaining == population) {
         finish_small_rank_bucket<THREADS, Index, true>(out, offset, s, higher, population, remaining);
@@ -1390,7 +940,7 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
     }
 }
 
-template <uint32_t THREADS, typename Index, bool AGGREGATE_COARSE>
+template <uint32_t THREADS, typename Index>
 __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
     constexpr unsigned WARPS = THREADS / 32;
     const unsigned t = threadIdx.x;
@@ -1406,15 +956,6 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
     if (t == 0) s.nan = s.write = s.count = s.eqwrite = 0;
     for (unsigned b = t; b < BINS; b += THREADS) s.hist[b] = 0;
     __syncthreads();
-    bool aggregate_short = false;
-    if constexpr (AGGREGATE_COARSE) {
-        if (len > a.topk) {
-            const unsigned bits = x[unsigned((2u * (t & 31u) + 1u) * len) >> 6];
-            const unsigned peers = __match_any_sync(0xffffffffu, coarse(bits));
-            aggregate_short = __any_sync(0xffffffffu, __popc(peers) >= 12) &&
-                              !__any_sync(0xffffffffu, (bits & 0x7fffffffu) == 0);
-        }
-    }
     unsigned maximum_magnitude = 0;
     const unsigned full = len / (THREADS * 4) * (THREADS * 4);
     if (len > a.topk) {
@@ -1424,7 +965,7 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
                 ? *reinterpret_cast<const uint4*>(x + i) : uint4{x[i], x[i + 1], x[i + 2], x[i + 3]};
             maximum_magnitude = max(maximum_magnitude,
                 max(max(v.x & 0x7fffffffu, v.y & 0x7fffffffu), max(v.z & 0x7fffffffu, v.w & 0x7fffffffu)));
-            const bool aggregate = aggregate_short || len >= 32768u;
+            const bool aggregate = len >= 32768u;
             count_coarse_vector(s.hist.data, v.x, aggregate);
             count_coarse_vector(s.hist.data, v.y, aggregate);
             count_coarse_vector(s.hist.data, v.z, aggregate);
@@ -1520,18 +1061,20 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
         if (remaining == s.equal) { accept_bucket = true; break; }
         __syncthreads();
     }
-    for (unsigned j = t; j < (buffered ? ties : len); j += THREADS) {
-        const unsigned bits = buffered ? 0 : x[j];
-        const unsigned key = buffered ? rk[j / THREADS] : ordered_key_from_bits(bits);
-        const unsigned index = buffered ? ri[j / THREADS] : j;
-        if (buffered || coarse(bits) == bin) {
-            if (key > prefix || (accept_bucket && key == prefix)) {
-                out[atomicAdd(&s.write, 1u)] = Index(index) + offset;
-            } else if (!accept_bucket && key == prefix) {
-                const unsigned pos = atomicAdd(&s.eqwrite, 1u);
-                if (pos < remaining) out[a.topk - remaining + pos] = Index(index) + offset;
-            }
-        }
+    const unsigned limit = buffered ? ties : len;
+    for (unsigned base = 0; base < limit; base += THREADS) {
+        const unsigned j = base + t;
+        const bool active = j < limit;
+        const unsigned bits = active && !buffered ? x[j] : 0u;
+        const unsigned key = active ? (buffered ? rk[j / THREADS] : ordered_key_from_bits(bits)) : 0u;
+        const unsigned index = active ? (buffered ? ri[j / THREADS] : j) : 0u;
+        const bool in_bin = active && (buffered || coarse(bits) == bin);
+        const bool is_gt = in_bin && (key > prefix || (accept_bucket && key == prefix));
+        const bool is_eq = in_bin && !accept_bucket && key == prefix;
+        if (!__any_sync(0xffffffffu, is_gt || is_eq)) continue;
+        const uint2 slot = reserve_vector(&s.write, &s.eqwrite, unsigned(is_gt), unsigned(is_eq));
+        if (is_gt && slot.x < a.topk) out[slot.x] = Index(index) + offset;
+        if (is_eq && slot.y < remaining) out[a.topk - remaining + slot.y] = Index(index) + offset;
     }
 }
 
@@ -1541,453 +1084,259 @@ __device__ __forceinline__ void exact_topk(TopkSelectArgs a) {
     exact_body<THREADS, Index>(a, s);
 }
 
-template <uint32_t THREADS, bool TRACK_SPARSE = false>
-__device__ __forceinline__ bool prefer_register_short(TopkSelectArgs a, int end,
-                                                                 bool* sparse = nullptr) {
-    if (end < 0) return false;
-    const unsigned length = unsigned(end);
-    if (length <= a.topk) return true;
-    __shared__ bool selected, sampled_sparse;
-    const unsigned t = threadIdx.x;
-    if (t < 32u) {
-        const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(blockIdx.x) * a.stride_input_batch;
-        const unsigned bits = scores[(uint64_t(length) * (2u * t + 1u)) >> 6];
-        const unsigned key = ordered_key_from_bits(bits);
-        const unsigned absolute = bits & 0x7fffffffu;
-        const unsigned low = __reduce_min_sync(0xffffffffu, key);
-        const unsigned high = __reduce_max_sync(0xffffffffu, key);
-        const bool special = __any_sync(0xffffffffu, absolute >= 0x7f800000u);
-        const bool quantized = __all_sync(0xffffffffu, (bits & 0xffffu) == 0u);
-        const float value = __uint_as_float(bits);
-        const bool integer = __all_sync(0xffffffffu, absolute < 0x4b000000u && value == truncf(value));
-        const unsigned peers = __match_any_sync(0xffffffffu, bits);
-        const bool repeated = __any_sync(0xffffffffu, __popc(peers) >= 8u);
-        const unsigned sat_high = __popc(__ballot_sync(0xffffffffu, bits >= 0x40f80000u && bits <= 0x7f800000u));
-        const bool saturated = uint64_t(sat_high) * length >= uint64_t(a.topk) * 24u;
-        const unsigned tiny = __popc(__ballot_sync(0xffffffffu, bits && bits < 0x38800000u));
-        if constexpr (TRACK_SPARSE) {
-            const unsigned zeros = __popc(__ballot_sync(0xffffffffu, absolute == 0u));
-            const bool nonnegative = __all_sync(0xffffffffu, absolute == 0u || bits <= 0x7f800000u);
-            if (!t) sampled_sparse = zeros >= 28u && nonnegative;
-        }
-        if (t == 0)
-            selected = special || quantized || integer || repeated || saturated || high - low <= 4095u || tiny >= 2u;
-    }
-    __syncthreads();
-    if constexpr (TRACK_SPARSE) *sparse = sampled_sparse;
-    return selected;
-}
-
-template <uint32_t THREADS>
-__device__ __forceinline__ bool sample_sparse_positive(const unsigned* scores, unsigned length) {
-    __shared__ bool sparse;
-    const unsigned t = threadIdx.x;
-    if (t < 32u) {
-        const unsigned sample = scores[(uint64_t(length) * (2u * t + 1u)) >> 6];
-        const unsigned magnitude = sample & 0x7fffffffu;
-        const unsigned zeros = __popc(__ballot_sync(0xffffffffu, magnitude == 0u));
-        const bool nonnegative = __all_sync(0xffffffffu,
-            magnitude == 0u || sample <= 0x7f800000u);
-        if (!t) sparse = zeros >= 28u && nonnegative;
-    }
-    __syncthreads();
-    return sparse;
-}
-
-template <uint32_t THREADS>
-__device__ __forceinline__ LongRowPolicy long_row_policy(TopkSelectArgs a, bool& ordered) {
-    // Each warp examines eight coalesced tiles from one representative row.
-    // Sampling only selects a speculative floor. Every output is proved by a
-    // full-row count or by the exact fallback, including on mixed batches.
-    const unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    constexpr unsigned warps = THREADS / 32, samples = 256;
-    const unsigned row = (2u * warp + 1u) * a.batch_size / (2u * warps);
-    const int length = a.end_ptr[row];
-    const bool valid = length > 16384 && unsigned(length) <= a.vocab_size;
-    unsigned positive = 0, saturated = 0, lo = 255, hi = 0;
-    bool nondecreasing = true, nonincreasing = true;
-    if (valid) {
-        const unsigned* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    #pragma unroll
-        for (unsigned group = 0; group < samples / 32; ++group) {
-            const unsigned first = (unsigned(length) - 32) * (2u * group + 1u) / (2u * (samples / 32));
-            const unsigned bits = scores[first + lane], bin = coarse(bits);
-            const unsigned key = ordered_key_from_bits(bits);
-            const unsigned previous = __shfl_up_sync(0xffffffffu, key, 1);
-            const bool number = !is_nan_bits(bits);
-            nondecreasing &= number && (!lane || key >= previous);
-            nonincreasing &= number && (!lane || key <= previous);
-            positive += bits != 0 && bits <= 0x7f800000u;
-            saturated += bin == 255;
-            lo = min(lo, bin);
-            hi = max(hi, bin);
-        }
-        positive = __reduce_add_sync(0xffffffffu, positive);
-        saturated = __reduce_add_sync(0xffffffffu, saturated);
-        lo = __reduce_min_sync(0xffffffffu, lo);
-        hi = __reduce_max_sync(0xffffffffu, hi);
-        nondecreasing = __all_sync(0xffffffffu, nondecreasing);
-        nonincreasing = __all_sync(0xffffffffu, nonincreasing);
-    }
-    const bool feasible = valid && positive && lo != hi && saturated * unsigned(length) < samples * a.topk;
-    const bool sparse = feasible && positive * unsigned(length) <= samples * SAMPLE_CAP;
-    const unsigned rows = __syncthreads_count(!lane && valid);
-    const unsigned positives = __syncthreads_count(!lane && sparse);
-    const unsigned sampled = __syncthreads_count(!lane && feasible && !sparse);
-    const unsigned ordered_rows = __syncthreads_count(
-        !lane && valid && lo != hi && (nondecreasing || nonincreasing));
-    ordered = rows && ordered_rows * 4 >= rows * 3;
-    if (rows && positives * 4 >= rows * 3) return positive_rows;
-    if (rows && sampled * 4 >= rows * 3) return sampled_rows;
-    return radix_rows;
-}
-
 template <uint32_t THREADS, typename Index>
-__device__ void select_all_except_minimum(TopkSelectArgs a, Shared<THREADS>& s, unsigned length) {
-    constexpr unsigned WARPS = THREADS / 32;
-    const unsigned row = blockIdx.x, t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    auto* output = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    unsigned minimum = 0xffffffffu, column = 0xffffffffu;
-    bool nan = false;
-    for (unsigned i = t; i < length; i += THREADS) {
-        const unsigned bits = scores[i], key = ordered_key_from_bits(bits);
-        nan |= is_nan_bits(bits);
-        if (key < minimum) {
-            minimum = key;
-            column = i;
-        }
-    }
-    if (__syncthreads_or(nan)) {
-        if (t == 0) {
-            if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
-            else output[0] = 0x3f3f3f3f;
-        }
-        return;
-    }
-    const unsigned lo = __reduce_min_sync(0xffffffffu, minimum);
-    const unsigned pos = __reduce_min_sync(0xffffffffu, minimum == lo ? column : 0xffffffffu);
-    if (lane == 0) {
-        s.minimum[warp] = lo;
-        s.warps[warp] = pos;
-    }
-    __syncthreads();
-    const unsigned key = lane < WARPS ? s.minimum[lane] : 0xffffffffu;
-    const unsigned minimum_key = __reduce_min_sync(0xffffffffu, key);
-    const unsigned excluded = __reduce_min_sync(0xffffffffu, lane < WARPS && key == minimum_key
-                                                            ? s.warps[lane] : 0xffffffffu);
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    for (unsigned i = t; i < a.topk; i += THREADS)
-        output[i] = Index(i + unsigned(i >= excluded)) + offset;
-}
-
-template <uint32_t THREADS, typename Index, bool CLASSIFY_LONG_ROWS = false, bool BUILD_SHORT_SUBSET = false,
-         bool FILTER_REGISTER_POLICY = false>
-__device__ __forceinline__ void register_short_rows(TopkSelectArgs a, uint32_t last_length) {
-    if constexpr (CLASSIFY_LONG_ROWS) {
-        if (blockIdx.x == 0) {
-            const int first_length = a.end_ptr[0];
-            bool variable = false;
-            bool irregular = false;
-            for (unsigned r = threadIdx.x; r < a.batch_size; r += THREADS) {
-                const int length = a.end_ptr[r];
-                variable |= length != first_length;
-                irregular |= length > int(last_length) &&
-                             unsigned(length) < a.vocab_size - last_length;
-            }
-            const bool has_variable_length = __syncthreads_or(variable);
-            bool ordered = false;
-            auto policy = has_variable_length ? long_row_policy<THREADS>(a, ordered) : irregular_rows;
-            const bool has_irregular_long = __syncthreads_or(irregular);
-            // Prefer full-row certification for a sampled ordered cohort.
-            // Other irregular batches keep fusion unless the positive collector can certify them.
-            if (has_irregular_long && policy != positive_rows)
-                policy = ordered ? radix_rows : irregular_rows;
-            if (!threadIdx.x) *batch_length_flag(a) = policy;
-        }
-    }
-    const int end = a.end_ptr ? a.end_ptr[blockIdx.x] : int(a.vocab_size);
-    if (!valid_row_length(end, a.vocab_size) || !RowLengthWindow::up_to(last_length).contains(unsigned(end))) return;
-    __shared__ Shared<THREADS> s;
-    if constexpr (FILTER_REGISTER_POLICY) {
-        bool sparse = false;
-        if (!prefer_register_short<THREADS, true>(a, end, &sparse)) {
-            exact_body<THREADS, Index>(a, s);
-            return;
-        }
-        if (sparse && a.topk <= CAP && unsigned(end) <= a.vocab_size &&
-            finish_sparse_positive_row<THREADS, Index>(a, unsigned(end), s.indices)) return;
-    }
-    if constexpr (BUILD_SHORT_SUBSET) {
-        if (end >= 0 && unsigned(end) <= a.topk) {
-            if (threadIdx.x < 32) write_short_row_warp<Index, true>(a, blockIdx.x, unsigned(end));
-            return;
-        }
-        if (end == int(a.topk + 1u)) {
-            select_all_except_minimum<THREADS, Index>(a, s, unsigned(end));
-            return;
-        }
-    }
-    if constexpr (BUILD_SHORT_SUBSET || CLASSIFY_LONG_ROWS) {
-        if (end > 8192 && unsigned(end) <= a.vocab_size) {
-            if constexpr (CLASSIFY_LONG_ROWS) {
-                if (!prefer_register_short<THREADS>(a, end)) {
-                    exact_body<THREADS, Index>(a, s);
-                    return;
-                }
-            }
-            sample_select_direct<THREADS, Index, 16384, false, false, false, true>(a, s, unsigned(end), nullptr);
-            return;
-        }
-    }
-    if (end <= int(a.topk) || (CLASSIFY_LONG_ROWS && end > 8192)) exact_body<THREADS, Index>(a, s);
-    else if (end <= 4096) sample_select_direct<THREADS, Index,4096,false,false,false,true>(a,s,unsigned(end),nullptr);
-    else sample_select_direct<THREADS, Index,8192,false,false,false,true>(a,s,unsigned(end),nullptr);
-}
-
-template <uint32_t THREADS, typename Index, bool CLASSIFY_LENGTHS = false, bool AGGREGATE_COARSE = false, bool TRY_SPARSE = false>
 __device__ __forceinline__ void exact_short_subset(TopkSelectArgs a, uint32_t bounds) {
-    if constexpr (TRY_SPARSE && THREADS == 512) {
-        register_short_rows<THREADS, Index, false, true, true>(a, RowLengthWindow::unpack_short(bounds).max_inclusive);
-        return;
-    }
-    if constexpr (CLASSIFY_LENGTHS) {
-        if (blockIdx.x == 0) {
-            bool has_short_row = false;
-            for (unsigned r = threadIdx.x; r < a.batch_size; r += THREADS)
-                has_short_row |= a.end_ptr[r] <= int(a.vocab_size / 2);
-            const bool use_stream = __syncthreads_or(has_short_row);
-            if (threadIdx.x == 0) *batch_length_flag(a) = use_stream;
-        }
-    }
     int end = a.end_ptr ? a.end_ptr[blockIdx.x] : int(a.vocab_size);
     if (!valid_row_length(end, a.vocab_size)) return;
     if (!RowLengthWindow::unpack_short(bounds).contains(unsigned(end))) return;
     __shared__ Shared<THREADS> s;
-    if constexpr (TRY_SPARSE) {
-        if (end > int(a.topk) && unsigned(end) <= a.vocab_size) {
-            const auto* scores = static_cast<const unsigned*>(a.input) +
-                uint64_t(blockIdx.x) * a.stride_input_batch;
-            if (sample_sparse_positive<THREADS>(scores, unsigned(end)) &&
-                finish_sparse_positive_row<THREADS, Index, true>(a, unsigned(end), s.indices)) return;
-        }
-    }
-    exact_body<THREADS, Index, AGGREGATE_COARSE>(a, s);
-}
-
-// Use a stratified warp sample to place a monotone histogram around the
-// upper tail. The two saturation bins still cover every unsampled key.
-template <uint32_t THREADS, typename Index, bool PROVE_RANK = false>
-__device__ void ranged_stream(TopkSelectArgs a, Shared<THREADS>& s, StreamingHistogram<THREADS>& histogram) {
-    streaming_exact<THREADS, Index, true, false, false, false, false, false, true, PROVE_RANK>(a, s, histogram);
+    exact_body<THREADS, Index>(a, s);
 }
 
 template <uint32_t THREADS, typename Index>
-__device__ __forceinline__ void stream_exact_prefill_long_rows(TopkSelectArgs a, uint32_t split) {
-    const int end = a.end_ptr[blockIdx.x];
-    if (!valid_row_length(end, a.vocab_size) || !RowLengthWindow::above(split).contains(unsigned(end))) return;
-    const unsigned length = end;
-    __shared__ union { Shared<THREADS> state; StreamingHistogram<THREADS> histogram; } work;
-    const auto policy = inspect_stream_sample<THREADS, true, true>(a, length);
-    if (policy == maximum_fp32_range && finish_maximum_fp32_values<THREADS, Index>(a, length, work.histogram.hist)) return;
-    if ((policy == increasing_order || policy == decreasing_order) &&
-        finish_monotone_indices<THREADS, Index>(a, length, policy == increasing_order)) return;
-    if (policy == narrow_mantissa_range &&
-        finish_stream_narrow_mantissa<THREADS, Index>(a, length, work.histogram.hist)) return;
-    if (policy == sparse_positive_range && finish_sparse_positive_row<THREADS, Index>(a, length, work.histogram.hist)) return;
-    if (policy == near_zero_range && finish_stream_near_zero_row<THREADS, Index>(a, length, work.histogram.hist)) return;
-    if (policy == separated_positive_range) {
-        if (finish_stream_near_zero_row<THREADS, Index, true>(a, length, work.histogram.hist, nullptr, 0.98f)) return;
-        ranged_stream<THREADS, Index, true>(a, work.state, work.histogram);
-        return;
+__device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Shared<THREADS>& state,
+                                        unsigned* histogram, unsigned row = blockIdx.x) {
+    constexpr unsigned WARPS = THREADS / 32, VEC_SAMPLES = 512u, CAPACITY = 4096u - BINS;
+    if (a.topk * 7u > CAPACITY || length <= 16384u || a.return_value || a.sorted_value || a.sorted_index) return false;
+    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
+    if ((reinterpret_cast<uintptr_t>(scores) & 15u) != 0u) return false;
+    constexpr unsigned VEC_ITERS = (VEC_SAMPLES + THREADS - 1u) / THREADS;
+    const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    __shared__ unsigned count, greater, equal, warps[WARPS], min_warps[WARPS], threshold, above, tied;
+    for (unsigned b = t; b < 4096u; b += THREADS) histogram[b] = 0u;
+    if (t == 0) count = 0u;
+    __syncthreads();
+    const unsigned stride4 = max(1u, length >> 11), max_pos4 = (length - 4u) & ~3u;
+    uint4 sample_vecs[VEC_ITERS];
+#pragma unroll
+    for (unsigned it = 0; it < VEC_ITERS; ++it) {
+        const unsigned g = t + it * THREADS; const bool active = g < VEC_SAMPLES;
+        uint4 w{0u, 0u, 0u, 0u};
+        if (active) {
+            const unsigned base = unsigned(((uint64_t(g) * length) >> 9) & ~3ull), h = ((g * 2654435761u) >> 16) & 0xffffu;
+            w = *reinterpret_cast<const uint4*>(scores + min(base + (unsigned((uint64_t(h) * stride4) >> 16) << 2), max_pos4));
+        }
+        const unsigned raw4[4] = {w.x, w.y, w.z, w.w}; unsigned k4[4];
+    #pragma unroll
+        for (unsigned j = 0; j < 4u; ++j) {
+            const bool ok = active && !is_nan_bits(raw4[j]);
+            const unsigned key = ok ? canonical_key_from_bits(raw4[j]) : 0u; k4[j] = key;
+            const unsigned bin = ok ? (key >> 20) : 4096u, b0 = __shfl_sync(0xffffffffu, bin, 0);
+            if (__all_sync(0xffffffffu, ok && bin == b0)) { if (lane == 0) atomicAdd(histogram + b0, 32u); }
+            else if (ok) atomicAdd(histogram + bin, 1u);
+        }
+        sample_vecs[it] = {k4[0], k4[1], k4[2], k4[3]};
     }
-    streaming_exact<THREADS, Index, true, true, true, false, false, true>(a, work.state, work.histogram);
+    __syncthreads();
+    struct HistogramView { unsigned *hist, *warps, &threshold, &above, &equal; };
+    HistogramView rank_view{histogram, warps, threshold, above, tied};
+    const unsigned tail = unsigned((uint64_t(a.topk) * 2048u * 18u + uint64_t(length) * 8u - 1u) / (uint64_t(length) * 8u));
+    const unsigned rank0 = min(2048u, tail + 14u);
+    select_hist<THREADS, 4096>(rank_view, rank0);
+    unsigned rem_rank = rank0 - above, s_prefix = threshold << 20, s_mask = 0xfff00000u, sampled_ge = above + tied, eq_cnt = tied;
+    const unsigned stop_eq = max(1u, unsigned((uint64_t(a.topk) * 2048u) / length));
+    __syncthreads();
+    for (int shift = 12; shift >= 4 && eq_cnt > stop_eq && eq_cnt > 1u && uint64_t(sampled_ge) * length > uint64_t(3u * a.topk) * 2048u; shift -= 8) {
+        for (unsigned b = t; b < BINS; b += THREADS) histogram[b] = 0u;
+        __syncthreads();
+    #pragma unroll
+        for (unsigned it = 0; it < VEC_ITERS; ++it) {
+            const bool active = t + it * THREADS < VEC_SAMPLES;
+            const unsigned k4[4] = {sample_vecs[it].x, sample_vecs[it].y, sample_vecs[it].z, sample_vecs[it].w};
+        #pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                const bool ok = active && (k4[j] & s_mask) == s_prefix;
+                const unsigned bin = ok ? ((k4[j] >> shift) & 255u) : 256u, b0 = __shfl_sync(0xffffffffu, bin, 0);
+                if (__all_sync(0xffffffffu, ok && bin == b0)) { if (lane == 0) atomicAdd(histogram + b0, 32u); }
+                else if (ok) atomicAdd(histogram + bin, 1u);
+            }
+        }
+        __syncthreads(); select_hist<THREADS, BINS>(rank_view, rem_rank);
+        rem_rank -= above; s_prefix |= threshold << shift; s_mask |= 255u << shift;
+        eq_cnt = tied; sampled_ge = (rank0 - rem_rank) + tied; __syncthreads();
+    }
+    if (uint64_t(sampled_ge) * length > uint64_t(CAPACITY - 440u) * 2048u) { __syncthreads(); return false; }
+    const unsigned lower = max(0x007fffffu, s_prefix); auto* columns = histogram + BINS; unsigned magnitude = 0u;
+    const float low_f = __uint_as_float(lower & 0x80000000u ? lower ^ 0x80000000u : ~lower);
+    const auto keep = [&](unsigned b) { return __uint_as_float(b) >= low_f; };
+    const auto vec_mask = [&](uint4 w) {
+        magnitude = max(magnitude, max(max(w.x & 0x7fffffffu, w.y & 0x7fffffffu), max(w.z & 0x7fffffffu, w.w & 0x7fffffffu)));
+        return (unsigned(keep(w.x)) << 0) | (unsigned(keep(w.y)) << 1) | (unsigned(keep(w.z)) << 2) | (unsigned(keep(w.w)) << 3);
+    };
+    const auto emit_mask = [&](unsigned m, unsigned base_col) {
+        if (!__any_sync(0xffffffffu, m)) return;
+        const uint4 slots = reserve_sample(&count, m); const unsigned pos[4] = {slots.x, slots.y, slots.z, slots.w};
+    #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) if ((m & (1u << j)) && pos[j] < CAPACITY) columns[pos[j]] = base_col + j;
+    };
+    const unsigned full = length / (4u * THREADS) * (4u * THREADS); unsigned tile = 0u;
+    for (; tile + 4u * THREADS < full; tile += 8u * THREADS) {
+        const unsigned first = tile + 4u * t, second = first + 4u * THREADS; uint4 head{}, tail_v{};
+        load_global_pair(scores + first, scores + second, head, tail_v);
+        const unsigned m0 = vec_mask(head), m1 = vec_mask(tail_v), cnt = __popc(m0) + __popc(m1);
+        if (!__any_sync(0xffffffffu, cnt)) continue;
+        unsigned scan = cnt, base_slot = 0u;
+    #pragma unroll
+        for (unsigned off = 1; off < 32; off <<= 1) { const unsigned prev = __shfl_up_sync(0xffffffffu, scan, off); if (lane >= off) scan += prev; }
+        if (lane == 31u) base_slot = atomicAdd(&count, scan);
+        unsigned pos = __shfl_sync(0xffffffffu, base_slot, 31) + scan - cnt;
+    #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) if (m0 & (1u << j)) { if (pos < CAPACITY) columns[pos] = first + j; ++pos; }
+    #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) if (m1 & (1u << j)) { if (pos < CAPACITY) columns[pos] = second + j; ++pos; }
+    }
+    for (; tile < full; tile += 4u * THREADS) emit_mask(vec_mask(*reinterpret_cast<const uint4*>(scores + tile + 4u * t)), tile + 4u * t);
+    if (tile < length) {
+        const unsigned first = tile + 4u * t; const uint4 w = load4(scores, first, length);
+        const unsigned vals[4] = {w.x, w.y, w.z, w.w}; unsigned m = 0u;
+    #pragma unroll
+        for (unsigned j = 0; j < 4; ++j) if (first + j < length) { magnitude = max(magnitude, vals[j] & 0x7fffffffu); m |= unsigned(keep(vals[j])) << j; }
+        emit_mask(m, first);
+    }
+    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
+    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+    if (__syncthreads_or(magnitude > 0x7f800000u)) {
+        if (t == 0) { if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found"); else out[0] = 0x3f3f3f3f; }
+        return true;
+    }
+    const unsigned total = count;
+    if (total < a.topk || total > CAPACITY) { __syncthreads(); return false; }
+    if (total == a.topk) { for (unsigned i = t; i < total; i += THREADS) out[i] = Index(columns[i]) + offset; return true; }
+    if (total <= 1024u) { sample_select_direct<THREADS, Index, 1024, false, true, false, false, true>(a, state, total, reinterpret_cast<const uint2*>(columns), row); return true; }
+    if (total <= 2048u) { sample_select_direct<THREADS, Index, 2048, false, true, false, false, true>(a, state, total, reinterpret_cast<const uint2*>(columns), row); return true; }
+    unsigned lo = 0xffffffffu, hi = 0u;
+    for (unsigned i = t; i < total; i += THREADS) { const unsigned k = ordered_key_from_bits(scores[columns[i]]); lo = min(lo, k); hi = max(hi, k); }
+    lo = __reduce_min_sync(0xffffffffu, lo); hi = __reduce_max_sync(0xffffffffu, hi);
+    if (lane == 0) { min_warps[warp] = lo; warps[warp] = hi; }
+    if (t == 0) greater = equal = 0u;
+    __syncthreads();
+    lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? min_warps[lane] : 0xffffffffu);
+    hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? warps[lane] : 0u);
+    const unsigned diff = lo ^ hi; const int first_shift = diff ? ((31 - __clz(diff)) & ~7) : -8;
+    unsigned mask = first_shift == 24 ? 0u : first_shift < 0 ? 0xffffffffu : 0xffffffffu << (first_shift + 8), prefix = lo & mask, remain = a.topk;
+    bool whole = false;
+    for (int shift = first_shift; shift >= 0 && !whole; shift -= 8) {
+        for (unsigned i = t; i < BINS; i += THREADS) histogram[i] = 0u;
+        __syncthreads();
+        for (unsigned i = t; i < total; i += THREADS) {
+            const unsigned key = ordered_key_from_bits(scores[columns[i]]);
+            if ((key & mask) == prefix) atomicAdd(histogram + ((key >> shift) & 255u), 1u);
+        }
+        __syncthreads(); select_hist<THREADS, BINS>(rank_view, remain);
+        remain -= above; prefix |= threshold << shift; mask |= 255u << shift; whole = remain == tied; __syncthreads();
+    }
+    for (unsigned base_i = 0; base_i < total; base_i += THREADS) {
+        const unsigned i = base_i + t, col = i < total ? columns[i] : 0u;
+        const unsigned key = i < total ? (ordered_key_from_bits(scores[col]) & mask) : 0u;
+        const bool is_gt = i < total && key > prefix, is_eq = i < total && key == prefix;
+        if (!__any_sync(0xffffffffu, is_gt || is_eq)) continue;
+        const uint2 slot = reserve_vector(&greater, &equal, unsigned(is_gt), unsigned(is_eq));
+        if (is_gt) out[slot.x] = Index(col) + offset;
+        if (is_eq && (whole || slot.y < remain)) out[a.topk - remain + slot.y] = Index(col) + offset;
+    }
+    return true;
 }
 
-template <uint32_t THREADS, typename Index, bool LOCAL_ZERO = true>
+template <uint32_t THREADS, typename Index>
 __device__ __forceinline__ void stream_exact_midwidth(TopkSelectArgs a) {
+    if (a.ppu_workspace && threadIdx.x == 0) static_cast<unsigned*>(a.ppu_workspace)[blockIdx.x] = 0u;
     const uint32_t row = blockIdx.x;
     const int length = a.end_ptr[row];
-    if (uint32_t(length) <= a.topk && reinterpret_cast<uintptr_t>(a.output_index) % 16 == 0 &&
-        a.stride_output_index_batch % 4 == 0) {
-        if (threadIdx.x < 32) write_short_row_warp<Index, true>(a, row, length);
+    if (length < 0 || unsigned(length) > a.vocab_size) {
+        if (threadIdx.x == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
+        return;
+    }
+    if (unsigned(length) <= a.topk) {
+        const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
+        auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
+        bool lane_nan = false;
+        const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0u;
+        const unsigned vec_end = aligned ? (unsigned(length) & ~3u) : 0u;
+        for (unsigned col = threadIdx.x * 4u; col < vec_end; col += THREADS * 4u) {
+            const uint4 v = *reinterpret_cast<const uint4*>(scores + col);
+            lane_nan |= is_nan_bits(v.x) | is_nan_bits(v.y) | is_nan_bits(v.z) | is_nan_bits(v.w);
+        }
+        for (unsigned col = vec_end + threadIdx.x; col < unsigned(length); col += THREADS)
+            lane_nan |= is_nan_bits(scores[col]);
+        if (__syncthreads_or(lane_nan)) {
+            if (threadIdx.x == 0) {
+                if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
+                else out[0] = 0x3f3f3f3f;
+            }
+        } else {
+            const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+            write_short_indices<Index, THREADS>(out, a.topk, unsigned(length), offset, a.idx_oob_fill_value);
+        }
         return;
     }
     __shared__ union { Shared<THREADS> state; StreamingHistogram<THREADS> histogram; } work;
-    const auto policy = inspect_stream_sample<THREADS, true>(a, unsigned(length));
-    if ((policy == increasing_order || policy == decreasing_order) &&
-        finish_monotone_indices<THREADS, Index>(a, unsigned(length), policy == increasing_order)) return;
-    if (policy == narrow_mantissa_range &&
-        finish_stream_narrow_mantissa<THREADS, Index>(a, unsigned(length), work.histogram.hist)) return;
-    if (policy == sparse_positive_range &&
-        finish_sparse_positive_row<THREADS, Index>(a, unsigned(length), work.histogram.hist)) return;
-    if (policy == near_zero_range) {
-        if constexpr (THREADS >= 512) {
-            if (finish_stream_near_zero_row<THREADS, Index, false, true>(
-                    a, unsigned(length), work.histogram.hist, &work.state)) return;
-        } else if (finish_stream_near_zero_row<THREADS, Index>(a, unsigned(length), work.histogram.hist)) {
-            return;
-        }
-    }
-    if (policy == separated_positive_range) {
-        if constexpr (THREADS >= 512) {
-            if (finish_stream_near_zero_row<THREADS, Index, true, true>(
-                    a, unsigned(length), work.histogram.hist, &work.state)) return;
-        } else if (finish_stream_near_zero_row<THREADS, Index, true>(a, unsigned(length), work.histogram.hist)) {
-            return;
-        }
-        ranged_stream<THREADS, Index, true>(a, work.state, work.histogram);
-        return;
-    }
-    streaming_exact<THREADS, Index, true, LOCAL_ZERO, true, true, LOCAL_ZERO>(a, work.state, work.histogram);
+    if (length > int(a.topk) && try_stream_smallk_1pass<THREADS, Index>(a, unsigned(length), work.state, work.histogram.hist, row)) return;
+    streaming_exact<THREADS, Index, true, false, false, false, true>(a, work.state, work.histogram);
 }
 }  // namespace detail
 
 template <uint32_t THREADS, typename Index>
-__global__ __launch_bounds__(THREADS, 1) void exact_topk(TopkSelectArgs a) {
-    detail::exact_topk<THREADS, Index>(a);
-}
+__global__ __launch_bounds__(THREADS, 1) void exact_topk(TopkSelectArgs a) { detail::exact_topk<THREADS, Index>(a); }
 
 template <typename Index, ExactShortSpec Spec>
-__global__ __launch_bounds__(Spec.threads, 1)
-void exact_short_subset(TopkSelectArgs a, uint32_t bounds) {
-    detail::exact_short_subset<Spec.threads, Index, Spec.classify_lengths,
-        Spec.aggregate_coarse, Spec.try_sparse>(a, bounds);
-}
-
-template <uint32_t THREADS, typename Index, bool CLASSIFY_LONG_ROWS = false, bool BUILD_SHORT_SUBSET = false,
-          bool FILTER_REGISTER_POLICY = false>
-__global__ __launch_bounds__(THREADS, 1) void register_short_rows(TopkSelectArgs a, uint32_t last_length) {
-    detail::register_short_rows<THREADS, Index, CLASSIFY_LONG_ROWS, BUILD_SHORT_SUBSET, FILTER_REGISTER_POLICY>(a, last_length);
+__global__ __launch_bounds__(Spec.threads, 1) void exact_short_subset(TopkSelectArgs a, uint32_t bounds) {
+    detail::exact_short_subset<Spec.threads, Index>(a, bounds);
 }
 
 template <typename Index, ExactLongSpec Spec>
 __global__ __launch_bounds__(Spec.threads, 1)
 void stream_exact_long_subset(TopkSelectArgs a, uint32_t first_length) {
     constexpr auto THREADS = Spec.threads;
-    constexpr bool FILTER_BATCH = Spec.filter_batch, REGULAR_LONG_ROWS = Spec.regular_long_rows;
-    constexpr bool FAILED_ONLY = Spec.failed_only, AGGREGATE_VECTOR = Spec.aggregate_vector;
     using Shared = detail::Shared<THREADS>;
     using StreamingHistogram = detail::StreamingHistogram<THREADS>;
-    unsigned policy = detail::radix_rows;
-    if constexpr (FAILED_ONLY) {
-        if (*detail::batch_length_flag(a) || !detail::sample_meta(a, blockIdx.x)[3]) return;
-    } else if constexpr (FILTER_BATCH) {
-        policy = *detail::batch_length_flag(a);
-        if (!policy || (REGULAR_LONG_ROWS && policy == detail::sampled_rows)) return;
-    }
+    if (a.ppu_workspace && threadIdx.x == 0) static_cast<unsigned*>(a.ppu_workspace)[blockIdx.x] = 0u;
     const int end = a.end_ptr ? a.end_ptr[blockIdx.x] : int(a.vocab_size);
     if (!valid_row_length(end, a.vocab_size)) return;
     if (!RowLengthWindow{first_length, UINT32_MAX}.contains(unsigned(end))) return;
-    if constexpr (REGULAR_LONG_ROWS) {
-        if (policy == detail::positive_rows && unsigned(end) <= a.vocab_size && *detail::candidate_state(a, blockIdx.x)) return;
+    __shared__ union { Shared state; StreamingHistogram coarse_hist; } work;
+    if (end <= int(a.topk) || unsigned(end) > a.vocab_size) {
+        detail::exact_body<THREADS, Index>(a, work.state);
+        return;
     }
-    if constexpr (FILTER_BATCH && !REGULAR_LONG_ROWS) {
-        __shared__ union { Shared state; StreamingHistogram coarse_hist; } work;
-        detail::streaming_exact<THREADS, Index, true, false, false>(a, work.state, work.coarse_hist);
-    } else {
-        __shared__ union { Shared state; StreamingHistogram coarse_hist; } work;
-        if (end <= int(a.topk)) {
-            detail::exact_body<THREADS, Index>(a, work.state);
-            return;
-        }
-        if constexpr (THREADS == 256 && !FILTER_BATCH && !FAILED_ONLY && AGGREGATE_VECTOR) {
-            if (unsigned(end) <= min(4096u, a.vocab_size) && end == int(a.topk + 1u)) {
-                detail::select_all_except_minimum<THREADS, Index>(a, work.state, unsigned(end));
-                return;
-            }
-        }
-        // Estimate occupied coarse bins from one stratified warp. Select the
-        // radix representation for the full-row exact histogram.
-        __shared__ unsigned radix_mode;
-        if (unsigned(end) <= a.vocab_size && threadIdx.x < 32) {
-            const unsigned* row = static_cast<const unsigned*>(a.input) +
-                                  uint64_t(blockIdx.x)*a.stride_input_batch;
-            const unsigned bits=row[(unsigned(end)*(2u*threadIdx.x+1u))>>6];
-            const unsigned key=ordered_key_from_bits(bits);
-            const unsigned lo=__reduce_min_sync(0xffffffffu,key);
-            const unsigned hi=__reduce_max_sync(0xffffffffu,key);
-            const unsigned zeros=__popc(__ballot_sync(0xffffffffu,(bits&0x7fffffffu)==0));
-            const unsigned tiny = __popc(__ballot_sync(0xffffffffu, bits > 0u && bits < detail::TINY_POSITIVE_LIMIT));
-            const bool large = __any_sync(0xffffffffu, bits >= detail::TINY_POSITIVE_LIMIT && bits <= 0x7f800000u);
-            unsigned certified_band = 0;
-            if constexpr (THREADS == 256 && !FILTER_BATCH && !FAILED_ONLY && AGGREGATE_VECTOR) {
-                const bool special = __any_sync(0xffffffffu, (bits & 0x7fffffffu) >= 0x7f800000u);
-                const unsigned first = __shfl_sync(0xffffffffu, bits, 0);
-                const unsigned digit = first & ~4095u;
-                const bool narrow = __all_sync(0xffffffffu, (bits & ~4095u) == digit) &&
-                                    __any_sync(0xffffffffu, bits != first);
-                const unsigned small_negative = __popc(__ballot_sync(
-                    0xffffffffu, bits > 0x80000000u && bits <= 0xb7800000u));
-                const bool distant_negative = __any_sync(0xffffffffu, bits > 0xb7800000u && bits <= 0xff800000u);
-                const unsigned previous = __shfl_up_sync(0xffffffffu, key, 1);
-                const bool increasing = __all_sync(0xffffffffu, !(threadIdx.x & 31u) || key > previous);
-                const bool decreasing = __all_sync(0xffffffffu, !(threadIdx.x & 31u) || key < previous);
-                if (special && detail::sample_has_maximum_fp32(bits, unsigned(end), a.topk)) {
-                    certified_band = 7;
-                } else if (!special) {
-                    if (increasing) certified_band = 5;
-                    else if (decreasing) certified_band = 6;
-                    else if (zeros >= 24u) certified_band = 1;
-                    else if (small_negative >= 20u && large) certified_band = 2;
-                    else if (tiny >= 2u && (large || distant_negative)) certified_band = 3;
-                    else if (narrow && digit >= 0x00800000u && digit < 0x7f800000u) certified_band = 4;
-                }
-            } else if constexpr (REGULAR_LONG_ROWS) {
-                const bool nan = __any_sync(0xffffffffu, is_nan_bits(bits));
-                const unsigned prior = __shfl_up_sync(0xffffffffu, key, 1);
-                const bool increasing = __all_sync(0xffffffffu, !threadIdx.x || key > prior);
-                const bool decreasing = __all_sync(0xffffffffu, !threadIdx.x || key < prior);
-                if (!nan) certified_band = increasing ? 5u : decreasing ? 6u : 0u;
-            }
-            if (!threadIdx.x) {
-                const bool ranged = hi - lo < (1u << 17) || (tiny >= 2u && large) ||
-                                    (lo >= 0x7fffffffu && 32u-zeros <= 2u+(48u*a.topk+unsigned(end)-1u)/unsigned(end));
-                radix_mode = (certified_band << 2) | (ranged ? 2u : zeros ? 1u : 0u);
-            }
-        }
-        __syncthreads();
-        if constexpr (THREADS == 256 && !FILTER_BATCH && !FAILED_ONLY && AGGREGATE_VECTOR) {
-            if (unsigned(end) <= a.vocab_size) {
-                const unsigned band = radix_mode >> 2;
-                if (band == 1 && detail::finish_sparse_positive_row<THREADS, Index>(
-                        a, unsigned(end), work.coarse_hist.hist)) return;
-                if (band == 2 && detail::finish_stream_near_zero_row<THREADS, Index>(
-                        a, unsigned(end), work.coarse_hist.hist)) return;
-                if (band == 3 && detail::finish_stream_near_zero_row<THREADS, Index, true, true>(
-                        a, unsigned(end), work.coarse_hist.hist, &work.state)) return;
-                if (band == 4 && detail::finish_stream_narrow_mantissa<THREADS, Index>(
-                        a, unsigned(end), work.coarse_hist.hist)) return;
-                if ((band == 5 || band == 6) && detail::finish_monotone_indices<THREADS, Index>(
-                        a, unsigned(end), band == 5)) return;
-                if (band == 7 && detail::finish_maximum_fp32_values<THREADS, Index>(
-                        a, unsigned(end), work.coarse_hist.hist)) return;
-            }
-        }
-        if constexpr (REGULAR_LONG_ROWS) {
-            if (unsigned(end) <= a.vocab_size) {
-                const unsigned band = radix_mode >> 2;
-                if ((band == 5u || band == 6u) && detail::finish_monotone_indices<THREADS, Index>(
-                        a, unsigned(end), band == 5u)) return;
-            }
-        }
-        if (unsigned(end)>a.vocab_size) detail::exact_body<THREADS, Index>(a, work.state);
-        else if ((radix_mode & 3u) == 2u)
-            detail::ranged_stream<THREADS, Index, FAILED_ONLY || AGGREGATE_VECTOR>(a, work.state, work.coarse_hist);
-        else if ((radix_mode & 3u) == 1u)
-            detail::streaming_exact<THREADS, Index, true, true>(a, work.state, work.coarse_hist);
-        else
-            detail::streaming_exact<THREADS, Index, true, false, AGGREGATE_VECTOR>(a, work.state, work.coarse_hist);
-    }
+    if (detail::try_stream_smallk_1pass<THREADS, Index>(a, unsigned(end), work.state, work.coarse_hist.hist)) return;
+    detail::streaming_exact<THREADS, Index, true, false, false, false, true>(
+        a, work.state, work.coarse_hist);
 }
 
 template <uint32_t THREADS, typename Index>
-__global__ __launch_bounds__(THREADS, 1) void stream_exact_prefill_long_rows(TopkSelectArgs a, uint32_t split) {
-    detail::stream_exact_prefill_long_rows<THREADS, Index>(a, split);
+__global__ __launch_bounds__(THREADS, 1) void stream_exact_midwidth(TopkSelectArgs a) {
+    detail::stream_exact_midwidth<THREADS, Index>(a);
 }
 
-template <uint32_t THREADS, typename Index, bool LOCAL_ZERO = true>
-__global__ __launch_bounds__(THREADS, 1) void stream_exact_midwidth(TopkSelectArgs a) {
-    detail::stream_exact_midwidth<THREADS, Index, LOCAL_ZERO>(a);
+template <uint32_t THREADS, typename Index>
+__global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2) void stream_exact_overflow_refine(TopkSelectArgs a) {
+    const auto* flags = static_cast<const unsigned*>(a.ppu_workspace);
+    const unsigned t = threadIdx.x, lane = t & 31u;
+    bool any_ovf = false;
+    for (unsigned r = t; r < a.batch_size; r += THREADS) any_ovf |= (flags[r] != 0u);
+    if (!__syncthreads_or(any_ovf)) return;
+    __shared__ union { detail::Shared<THREADS> s; detail::StreamingHistogram<THREADS> h; uint2 pairs[2048]; } work;
+    __shared__ unsigned sm_write, sm_count, sm_min[THREADS / 32], sm_max[THREADS / 32];
+    unsigned ovf_idx = 0u;
+    for (unsigned r0 = 0u; r0 < a.batch_size; r0 += 32u) {
+        const bool flagged = (r0 + lane < a.batch_size) && (flags[r0 + lane] != 0u);
+        unsigned mask = __ballot_sync(0xffffffffu, flagged);
+        while (mask) {
+            const unsigned bit = unsigned(__ffs(mask) - 1);
+            mask &= mask - 1u;
+            if ((ovf_idx % gridDim.x) == blockIdx.x) {
+                const unsigned row = r0 + bit;
+                const unsigned* m = flags + a.batch_size + uint64_t(row) * 4u;
+                const uint2 bounds{m[0], m[1]}; const unsigned population = m[2], remaining = m[3];
+                const unsigned len = a.end_ptr ? unsigned(a.end_ptr[row]) : a.vocab_size;
+                const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
+                auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
+                const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+                detail::finish_overflow_12bit<THREADS, Index>(a, work.s, work.h, work.pairs, sm_write, sm_count, sm_min, sm_max, scores, out, len, offset, bounds, population, remaining, row);
+                __syncthreads();
+            }
+            ++ovf_idx;
+        }
+    }
 }
 }  // namespace indexer
