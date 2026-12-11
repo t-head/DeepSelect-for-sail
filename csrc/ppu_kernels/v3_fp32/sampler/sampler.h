@@ -5,7 +5,7 @@
 
 namespace topk_select_fp32 {
 
-enum class SamplerRoute { none, small, small_warp, buckets, pivot };
+enum class SamplerRoute { none, small, small_warp, buckets, pivot, pivot_streaming_retry };
 
 struct SamplerPlan {
     SamplerRoute route = SamplerRoute::none;

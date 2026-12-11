@@ -826,7 +826,7 @@ __global__ __launch_bounds__(512, 1) void retry_rows(TopkSelectArgs args, uint32
 }  // namespace pivot
 
 template<typename Index>
-void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args) {
+void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, bool streaming_retry = false) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     auto launch = [&]<bool LARGE>() {
         constexpr int vectors = 8;
@@ -842,6 +842,13 @@ void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args) 
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates<Index, LARGE>, args.batch_size, pivot::THREADS, 0, args);
         uint32_t groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
+        if constexpr (LARGE && sizeof(Index) == 4) {
+            if (streaming_retry) {
+                sequence.add(pivot::retry_rows<Index, 1, scan_threads, true, false>,
+                             args.batch_size, 512, 0, args, mask_stride);
+                return;
+            }
+        }
         if constexpr (!LARGE && sizeof(Index) == 4) {
             if (args.topk == 1024 && args.vocab_size == 129280) {
                 if (args.sorted_value)
