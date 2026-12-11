@@ -61,45 +61,23 @@ struct BoundedRegisterSpec {
     bool pipeline = false;
     bool merge_partial = false;
     bool write_partial = false;
-    bool narrow_k2048 = false;
+    bool single_tail = false;
+    bool raw_low_wave = false;
+    bool group_short = false;
 };
 
 struct SampleCollectSpec {
     uint32_t threads = 512;
     bool filter_short = false;
-    bool paired_loads = false;
-    bool dense_mid_sample = false;
-    bool skip_empty_tiles = false;
-    bool filter_batch = false;
-    bool positive_candidates = false;
-    uint32_t max_samples = 16384;
-    bool positive_columns = false;
-};
-
-struct AdaptiveSpeculativeSpec {
-    uint32_t threads = 512;
-    bool skip_short = false;
-    uint32_t candidate_cap = 8192;
-    bool distributed = false;
-    bool retain_under = false;
-    bool dense_rank = false;
-    bool columns_only = false;
-    bool short_subset = false;
+    uint32_t max_samples = 8192;
 };
 
 struct ExactShortSpec {
     uint32_t threads = 128;
-    bool classify_lengths = false;
-    bool aggregate_coarse = false;
-    bool try_sparse = false;
 };
 
 struct ExactLongSpec {
     uint32_t threads = 256;
-    bool filter_batch = false;
-    bool regular_long_rows = false;
-    bool failed_only = false;
-    bool aggregate_vector = false;
 };
 
 struct PublicRowSpec {

@@ -12,8 +12,8 @@
 namespace topk_select_fp32 {
 namespace {
 
-template<bool SEGMENTED, unsigned WARPS = 8>
-__global__ __launch_bounds__(WARPS * 32) void short_identity(TopkSelectArgs args) {
+__global__ __launch_bounds__(128) void short_identity(TopkSelectArgs args) {
+    constexpr uint32_t WARPS = 4;
     const uint32_t row = blockIdx.x * WARPS + threadIdx.x / 32;
     if (row >= args.batch_size) return;
     const auto end = uint32_t(args.end_ptr[row]);
@@ -21,11 +21,10 @@ __global__ __launch_bounds__(WARPS * 32) void short_identity(TopkSelectArgs args
         if ((threadIdx.x & 31u) == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
         return;
     }
-    write_short_row_warp<int32_t, SEGMENTED, true>(args, row, end);
+    write_short_row_warp<int32_t, true, true>(args, row, end);
 }
 
-template<uint32_t THREADS>
-__global__ __launch_bounds__(THREADS) void short_identity_cta(TopkSelectArgs args) {
+__global__ __launch_bounds__(256) void short_identity_cta(TopkSelectArgs args) {
     const uint32_t row = blockIdx.x;
     const auto end = uint32_t(args.end_ptr[row]);
     if (end > args.vocab_size) {
@@ -36,12 +35,12 @@ __global__ __launch_bounds__(THREADS) void short_identity_cta(TopkSelectArgs arg
     auto* output = static_cast<int32_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
     uint32_t magnitude = 0;
     const uint32_t full_vectors = reinterpret_cast<uintptr_t>(input) % 16 == 0 ? end / 4 : 0;
-    for (uint32_t i = threadIdx.x; i < full_vectors; i += THREADS) {
+    for (uint32_t i = threadIdx.x; i < full_vectors; i += blockDim.x) {
         const uint4 values = reinterpret_cast<const uint4*>(input)[i];
         magnitude = max(magnitude, max(max(values.x & 0x7fffffffu, values.y & 0x7fffffffu),
                                        max(values.z & 0x7fffffffu, values.w & 0x7fffffffu)));
     }
-    for (uint32_t i = full_vectors * 4 + threadIdx.x; i < end; i += THREADS)
+    for (uint32_t i = full_vectors * 4 + threadIdx.x; i < end; i += blockDim.x)
         magnitude = max(magnitude, input[i] & 0x7fffffffu);
     if (__syncthreads_or(magnitude > 0x7f800000u)) {
         if (threadIdx.x == 0) {
@@ -51,12 +50,38 @@ __global__ __launch_bounds__(THREADS) void short_identity_cta(TopkSelectArgs arg
         return;
     }
     const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
-    write_short_indices<int32_t, THREADS>(output, args.topk, end, offset, args.idx_oob_fill_value);
+    if (reinterpret_cast<uintptr_t>(output) % 16 == 0 && (args.topk & 3u) == 0u) {
+        const uint32_t kept = min(end, args.topk);
+        const uint32_t full_out = kept >> 2;
+        const uint32_t total_out = args.topk >> 2;
+        const int32_t fill = args.idx_oob_fill_value;
+        const uint32_t off_bits = uint32_t(offset);
+        auto* vec_out = reinterpret_cast<int4*>(output);
+        for (uint32_t v = threadIdx.x; v < total_out; v += blockDim.x) {
+            if (v < full_out) {
+                const uint32_t first = (v << 2) + off_bits;
+                vec_out[v] = {int32_t(first), int32_t(first + 1u), int32_t(first + 2u), int32_t(first + 3u)};
+            } else if (v == full_out && (kept & 3u)) {
+                const uint32_t tail = kept & 3u;
+                const uint32_t first = (v << 2) + off_bits;
+                vec_out[v] = {int32_t(first),
+                              tail >= 2u ? int32_t(first + 1u) : fill,
+                              tail == 3u ? int32_t(first + 2u) : fill,
+                              fill};
+            } else {
+                vec_out[v] = {fill, fill, fill, fill};
+            }
+        }
+        return;
+    }
+    for (uint32_t i = threadIdx.x; i < args.topk; i += blockDim.x) {
+        output[i] = i < end ? int32_t(i + uint32_t(offset)) : args.idx_oob_fill_value;
+    }
 }
 
 template<typename Index, uint32_t CAPACITY, uint32_t THREADS = (CAPACITY <= 8192 ? 256 : 512),
          bool SKIP_LONG = false, bool FIXED_STEPS = false, bool PIPELINE = false, bool MERGE_PARTIAL = false, bool WRITE_PARTIAL = false,
-         bool SINGLE_TAIL = false, bool ZERO_FAST = false, bool RAW_LOW_WAVE = false>
+         bool SINGLE_TAIL = false, bool RAW_LOW_WAVE = false>
 __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t block = blockIdx.x,
                                                  RowLengthWindow window = RowLengthWindow::all()) {
     constexpr uint32_t WARPS = THREADS / 32;
@@ -98,35 +123,40 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
     auto input = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch + first;
     auto output = static_cast<Index*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
     int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+    constexpr bool VARIABLE_PARTIAL = MERGE_PARTIAL;
     const uint64_t* partial = nullptr;
-    if constexpr (MERGE_PARTIAL)
-        partial = static_cast<const uint64_t*>(args.ppu_workspace) + uint64_t(row) * CAPACITY;
+    uint32_t partial_len = CAPACITY;
+    if constexpr (MERGE_PARTIAL) {
+        partial_len = VARIABLE_PARTIAL ? args.ppu_split_count * args.topk : CAPACITY;
+        partial = static_cast<const uint64_t*>(args.ppu_workspace) + uint64_t(row) * partial_len;
+    }
     const auto write_nan = [&]() {
         if (tid == 0) {
             if (args.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
             else output[0] = 0x3f3f3f3f;
         }
     };
-    constexpr uint64_t invalid = (uint64_t(0xff800000u) << 32) | uint32_t(INT_MAX);
+    constexpr uint64_t invalid = uint32_t(INT_MAX);
+    constexpr uint64_t nan_sentinel = uint64_t(0xffffffffu) << 32;
     if constexpr (WRITE_PARTIAL) {
         // A short segment contributes each valid word to the merge.
         if (length <= args.topk) {
             bool have_nan = false;
             for (uint32_t i = tid; i < args.topk; i += THREADS) {
                 const uint32_t bits = i < length ? input[i] : 0u;
-                have_nan |= topk_select_common::is_nan_bits(bits);
-                partial_out[i] = i < length ? (uint64_t(bits) << 32) | (first + i) : invalid;
+                have_nan |= i < length && topk_select_common::is_nan_bits(bits);
+                partial_out[i] = i < length ? (uint64_t(canonical_key_from_bits(bits)) << 32) | (first + i) : invalid;
             }
             if (__syncthreads_or(have_nan) && tid == 0)
-                partial_out[0] = uint64_t(0x7fc00000u) << 32;
+                partial_out[0] = nan_sentinel;
             return;
         }
     }
-    constexpr bool CHECK_SHORT_FIRST = (SKIP_LONG || RAW_LOW_WAVE) && FIXED_STEPS && !WRITE_PARTIAL && !MERGE_PARTIAL;
+    constexpr bool CHECK_SHORT_FIRST = FIXED_STEPS && !WRITE_PARTIAL && !MERGE_PARTIAL;
     if constexpr (CHECK_SHORT_FIRST) {
         if (length <= args.topk) {
             if constexpr (WARPS == 1) {
-                write_short_row_warp<Index>(args, row, length);
+                write_short_row_warp<Index, false, true>(args, row, length);
             } else {
                 bool have_nan = false;
                 for (uint32_t i = tid; i < length; i += THREADS)
@@ -141,19 +171,27 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
                                 (CAPACITY == 16384 && THREADS == 1024);
     constexpr bool KNOW_KEY_RANGE = FIXED_STEPS && PIPELINE && RANGE_TILE &&
                                     !MERGE_PARTIAL && !WRITE_PARTIAL && !RAW_LOW_WAVE;
-    constexpr bool STRIPED_RAW_TILE = !PIPELINE && ITEMS == 32 &&
-        (CAPACITY == 7168 || CAPACITY == 8192 || CAPACITY == 16384);
-    constexpr bool RAW_BITPLANES = FIXED_STEPS && !MERGE_PARTIAL &&
-        (WRITE_PARTIAL ? ITEMS == 32 && CAPACITY >= 8192 :
-         RAW_LOW_WAVE || STRIPED_RAW_TILE || (PIPELINE && (WARPS == 11 || WARPS == 18)) || WARPS == 12 ||
-         CAPACITY == 32768);
+    constexpr bool STRIPED_RAW_TILE = !KNOW_KEY_RANGE &&
+        ((!PIPELINE && ((ITEMS == 32 && (CAPACITY == 8192 || CAPACITY == 16384 || CAPACITY == 32768 ||
+                                         (WARPS == 1 && CAPACITY == 1024))) ||
+                        (ITEMS == 16 && (CAPACITY == 4096 || CAPACITY == 8192 || CAPACITY == 16384)))) ||
+         (PIPELINE && !MERGE_PARTIAL && !WRITE_PARTIAL &&
+          ((ITEMS == 32 && (CAPACITY == 4096 || CAPACITY == 8192 || CAPACITY == 16384 || CAPACITY == 32768)) ||
+           (ITEMS == 16 && (CAPACITY == 2048 || CAPACITY == 4096 || CAPACITY == 16384)))));
+    constexpr bool RAW_BITPLANES = FIXED_STEPS &&
+        (MERGE_PARTIAL ? (ITEMS == 16 || ITEMS == 32) :
+         WRITE_PARTIAL ? ((ITEMS == 16 && CAPACITY >= 4096) || (ITEMS == 32 && CAPACITY >= 8192)) :
+         RAW_LOW_WAVE || STRIPED_RAW_TILE);
     static_assert(!RAW_BITPLANES || (TRANSPOSE && !KNOW_KEY_RANGE));
+    static_assert(!WRITE_PARTIAL || RAW_BITPLANES);
     constexpr bool PACKED_COLUMNS = KNOW_KEY_RANGE || RAW_LOW_WAVE || (WRITE_PARTIAL && RAW_BITPLANES);
+    constexpr bool PACKED_PAIRS = MERGE_PARTIAL && RAW_BITPLANES;
     const auto column = [&](uint32_t item) {
         if constexpr (SINGLE_TAIL) {
             if (item == ITEMS) return CAPACITY + tid;
         }
         if constexpr (PACKED_COLUMNS) return (item / 4 * THREADS + tid) * 4 + item % 4;
+        if constexpr (PACKED_PAIRS) return (item / 2 * THREADS + tid) * 2 + (item & 1u);
         return item * THREADS + tid;
     };
     uint32_t keys[TRANSPOSE ? 32 : ITEMS]{};
@@ -171,25 +209,60 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
     }
     uint32_t lower = 0xffffffffu, upper = 0;
     const bool aligned = (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
+    const bool aligned_pairs = (reinterpret_cast<uintptr_t>(partial) & 15u) == 0;
     uint4 tile{};
     #pragma unroll
     for (uint32_t j = 0; j < ITEMS; ++j) {
         const uint32_t i = column(j);
         if constexpr (MERGE_PARTIAL) {
-            const uint64_t pair = partial[i];
-            const uint32_t bits = uint32_t(pair >> 32);
-            const bool valid = uint32_t(pair) != uint32_t(INT_MAX);
-            have_nan |= valid && topk_select_common::is_nan_bits(bits);
-            keys[j] = canonical_key_from_bits(bits);
-            valid_keys |= uint32_t(valid) << j;
+            if constexpr (PACKED_PAIRS) {
+                if ((j & 1u) == 0u) {
+                    if (!VARIABLE_PARTIAL || i + 1u < partial_len) {
+                        if (aligned_pairs)
+                            tile = *reinterpret_cast<const uint4*>(partial + i);
+                        else {
+                            const uint64_t p0 = partial[i], p1 = partial[i + 1u];
+                            tile = {uint32_t(p0), uint32_t(p0 >> 32), uint32_t(p1), uint32_t(p1 >> 32)};
+                        }
+                    } else if (i < partial_len) {
+                        const uint64_t p0 = partial[i];
+                        tile = {uint32_t(p0), uint32_t(p0 >> 32), uint32_t(INT_MAX), 0u};
+                    } else {
+                        tile = {uint32_t(INT_MAX), 0u, uint32_t(INT_MAX), 0u};
+                    }
+                }
+                const uint32_t lo32 = (j & 1u) == 0u ? tile.x : tile.z;
+                const uint32_t hi32 = (j & 1u) == 0u ? tile.y : tile.w;
+                const bool valid = lo32 != uint32_t(INT_MAX);
+                have_nan |= valid && (hi32 == 0xffffffffu);
+                keys[j] = valid ? hi32 : 0u;
+                valid_keys |= uint32_t(valid) << j;
+                if (valid) {
+                    lower = min(lower, hi32);
+                    upper = max(upper, hi32);
+                }
+            } else {
+                const uint64_t pair = (!VARIABLE_PARTIAL || i < partial_len) ? partial[i] : invalid;
+                const uint32_t key = uint32_t(pair >> 32);
+                const bool valid = uint32_t(pair) != uint32_t(INT_MAX);
+                have_nan |= valid && (key == 0xffffffffu);
+                keys[j] = valid ? key : 0u;
+                valid_keys |= uint32_t(valid) << j;
+                if (valid) {
+                    lower = min(lower, key);
+                    upper = max(upper, key);
+                }
+            }
         } else {
             uint32_t bits;
             if constexpr (PACKED_COLUMNS) {
                 if (j % 4 == 0) {
-                    if (aligned && i + 3 < length)
+                    if (i >= length)
+                        tile = {0u, 0u, 0u, 0u};
+                    else if (aligned && i + 3 < length)
                         tile = *reinterpret_cast<const uint4*>(input + i);
                     else
-                        tile = {i < length ? input[i] : 0u, i + 1 < length ? input[i + 1] : 0u,
+                        tile = {input[i], i + 1 < length ? input[i + 1] : 0u,
                                 i + 2 < length ? input[i + 2] : 0u, i + 3 < length ? input[i + 3] : 0u};
                 }
                 const uint32_t values[4] = {tile.x, tile.y, tile.z, tile.w};
@@ -211,34 +284,24 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
             }
         }
     }
-    if constexpr (ZERO_FAST) {
-        static_assert(RAW_BITPLANES && !SINGLE_TAIL && !WRITE_PARTIAL);
-        // The loaded words cover the entire valid row. Signed zeros tie.
-        uint32_t bits = 0;
-        #pragma unroll
-        for (uint32_t j = 0; j < ITEMS; ++j) bits |= keys[j];
-        if (!__syncthreads_or((bits & 0x7fffffffu) != 0)) {
-            write_short_indices<Index, THREADS>(output, args.topk, min(length, args.topk),
-                                               offset, args.idx_oob_fill_value);
-            return;
-        }
-    }
     if constexpr (RAW_BITPLANES) {
         transpose_radix_keys<true, true>(keys);
-        uint32_t mantissa = 0, exponent = 0, saturated_exponent = 0xffffffffu;
-        #pragma unroll
-        for (uint32_t bit = 0; bit < 23; ++bit) mantissa |= keys[bit];
-        #pragma unroll
-        for (uint32_t bit = 23; bit < 31; ++bit) {
-            exponent |= keys[bit];
-            saturated_exponent &= keys[bit];
+        if constexpr (!MERGE_PARTIAL) {
+            uint32_t mantissa = 0, exponent = 0, saturated_exponent = 0xffffffffu;
+            #pragma unroll
+            for (uint32_t bit = 0; bit < 23; ++bit) mantissa |= keys[bit];
+            #pragma unroll
+            for (uint32_t bit = 23; bit < 31; ++bit) {
+                exponent |= keys[bit];
+                saturated_exponent &= keys[bit];
+            }
+            have_nan |= (saturated_exponent & mantissa) != 0;
+            // Fold all negative nonzero slots in parallel and canonicalize -0.
+            const uint32_t negative = keys[31] & (exponent | mantissa);
+            #pragma unroll
+            for (uint32_t bit = 0; bit < 31; ++bit) keys[bit] ^= negative;
+            keys[31] = ~negative;
         }
-        have_nan |= (saturated_exponent & mantissa) != 0;
-        // Fold all negative nonzero slots in parallel and canonicalize -0.
-        const uint32_t negative = keys[31] & (exponent | mantissa);
-        #pragma unroll
-        for (uint32_t bit = 0; bit < 31; ++bit) keys[bit] ^= negative;
-        keys[31] = ~negative;
     }
     bool row_has_nan;
     if constexpr (KNOW_KEY_RANGE) {
@@ -262,7 +325,7 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
     if (row_has_nan) {
         if constexpr (WRITE_PARTIAL) {
             for (uint32_t i = tid; i < args.topk; i += THREADS)
-                partial_out[i] = i == 0 ? uint64_t(0x7fc00000u) << 32 : invalid;
+                partial_out[i] = i == 0 ? nan_sentinel : invalid;
         } else {
             write_nan();
         }
@@ -311,9 +374,7 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
     if constexpr (TRANSPOSE) {
         if (FIXED_STEPS || __clz(lower ^ upper) <= 8) {
             RankMask candidates = valid_keys;
-            if constexpr (RAW_BITPLANES) {
-                // Each lane owns a prefix of valid slots, including the
-                // partial vector at the end of a packed row.
+            if constexpr (RAW_BITPLANES && !MERGE_PARTIAL) {
                 uint32_t active;
                 if constexpr (PACKED_COLUMNS) {
                     constexpr uint32_t stride = 4 * THREADS;
@@ -329,12 +390,31 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
                     candidates |= uint32_t(column(j) < length) << j;
             }
             int first_bit = FIXED_STEPS && !KNOW_KEY_RANGE ? 31 : 31 - __clz(lower ^ upper);
-            if constexpr (!RAW_BITPLANES)
-                transpose_radix_keys<FIXED_STEPS && !MERGE_PARTIAL && !WRITE_PARTIAL && CAPACITY >= 8192>(keys);
+            if constexpr (!RAW_BITPLANES) {
+                if constexpr (FIXED_STEPS && MERGE_PARTIAL)
+                    transpose_radix_keys<true, true>(keys);
+                else
+                    transpose_radix_keys<FIXED_STEPS && !MERGE_PARTIAL && !WRITE_PARTIAL && CAPACITY >= 8192>(keys);
+            }
             RankMask accepted = 0;
             uint32_t remaining = args.topk, total_candidates = length;
-            // Merge tiles count padding in length, not in their valid-key masks.
-            select_digit<30, WARPS, FIXED_STEPS, PIPELINE, !FIXED_STEPS || !MERGE_PARTIAL, KNOW_KEY_RANGE>(
+            if constexpr (MERGE_PARTIAL) {
+                const uint32_t warp_lo = __reduce_min_sync(0xffffffffu, lower);
+                const uint32_t warp_hi = __reduce_max_sync(0xffffffffu, upper);
+                const uint32_t warp_cnt = __reduce_add_sync(0xffffffffu, rank_mask_count(candidates));
+                if (lane == 0) {
+                    smem.minima[warp] = warp_lo;
+                    smem.maxima[warp] = warp_hi;
+                    smem.counts[0][warp] = warp_cnt;
+                }
+                __syncthreads();
+                lower = __reduce_min_sync(0xffffffffu, lane < WARPS ? smem.minima[lane] : 0xffffffffu);
+                upper = __reduce_max_sync(0xffffffffu, lane < WARPS ? smem.maxima[lane] : 0u);
+                total_candidates = __reduce_add_sync(0xffffffffu, lane < WARPS ? smem.counts[0][lane] : 0u);
+                __syncthreads();
+                first_bit = (lower == upper) ? -1 : (31 - __clz(lower ^ upper));
+            }
+            select_digit<30, WARPS, FIXED_STEPS, PIPELINE, true, KNOW_KEY_RANGE>(
                 keys, smem, first_bit, warp, lane, candidates, accepted, remaining, total_candidates, input, tail_key);
             greater = accepted;
             equal = candidates;
@@ -411,7 +491,7 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
         selected &= selected - 1;
         const uint32_t i = column(j);
         if constexpr (WRITE_PARTIAL)
-            partial_out[out++] = (uint64_t(input[i]) << 32) | (first + i);
+            partial_out[out++] = (uint64_t(canonical_key_from_bits(input[i])) << 32) | (first + i);
         else if constexpr (MERGE_PARTIAL)
             output[out++] = Index(uint32_t(partial[i])) + offset;
         else
@@ -422,7 +502,7 @@ __device__ __forceinline__ void bounded_topk_body(TopkSelectArgs args, uint32_t 
 template<typename Index, uint32_t THREADS>
 __device__ __forceinline__ bool write_bounded_short_groups(const TopkSelectArgs& args, uint32_t block = blockIdx.x) {
     constexpr uint32_t ROWS_PER_GROUP = THREADS / 32;
-    if (uint32_t(args.end_ptr[block]) <= args.topk &&
+    if (args.end_ptr && uint32_t(args.end_ptr[block]) <= args.topk &&
         reinterpret_cast<uintptr_t>(args.output_index) % 16 == 0 &&
         args.stride_output_index_batch % 4 == 0) {
         const uint32_t first = block / ROWS_PER_GROUP * ROWS_PER_GROUP;
@@ -446,41 +526,55 @@ void bounded_topk_kernel(TopkSelectArgs args, uint32_t last_length) {
     constexpr auto CAPACITY = Spec.capacity, THREADS = Spec.threads;
     constexpr bool SKIP_LONG = Spec.skip_long, FIXED_STEPS = Spec.fixed_steps, PIPELINE = Spec.pipeline;
     constexpr bool MERGE_PARTIAL = Spec.merge_partial, WRITE_PARTIAL = Spec.write_partial;
-    constexpr bool NARROW_K2048 = Spec.narrow_k2048;
-    const bool reverse = NARROW_K2048 && args.end_ptr[0] < args.end_ptr[args.batch_size - 1];
-    const uint32_t row = reverse ? args.batch_size - 1 - blockIdx.x : blockIdx.x;
+    constexpr bool SINGLE_TAIL = Spec.single_tail;
+    constexpr bool RAW_LOW_WAVE = Spec.raw_low_wave, GROUP_SHORT = Spec.group_short;
+    if constexpr (SINGLE_TAIL) {
+        const int end = args.end_ptr ? args.end_ptr[blockIdx.x] : int(args.vocab_size);
+        if (!valid_row_length(end, args.vocab_size)) return;
+        const uint32_t length = end;
+        if (last_length) {
+            if (!RowLengthWindow::above(last_length).contains(length)) return;
+        } else if (write_bounded_short_groups<Index, THREADS>(args)) {
+            return;
+        }
+        if (length <= 8192u) {
+            bounded_topk_body<Index, 8192, THREADS, true, true>(args);
+        } else {
+            bounded_topk_body<Index, 8192, THREADS, true, true, false, false, false, true>(args);
+        }
+        return;
+    }
+    const uint32_t row = blockIdx.x;
+    if constexpr (RAW_LOW_WAVE && GROUP_SHORT) {
+        if (write_bounded_short_groups<Index, THREADS>(args, row)) return;
+    }
     if constexpr (SKIP_LONG) {
-        const int end = args.end_ptr[row];
+        const int end = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
         if (!valid_row_length(end, args.vocab_size) ||
             !RowLengthWindow::up_to(last_length).contains(uint32_t(end))) return;
     }
     if constexpr (SKIP_LONG && FIXED_STEPS && CAPACITY == 8192) {
         if (write_bounded_short_groups<Index, THREADS>(args)) return;
     }
-    if constexpr (FIXED_STEPS && !MERGE_PARTIAL && !WRITE_PARTIAL &&
-                  (CAPACITY >= 18432 || (NARROW_K2048 && CAPACITY / THREADS == 32))) {
+    if constexpr (!RAW_LOW_WAVE && FIXED_STEPS && !MERGE_PARTIAL && !WRITE_PARTIAL &&
+                  CAPACITY >= 32768 && CAPACITY / THREADS == 32) {
         // The CTA still owns the entire row. Stripes past the effective end
         // need neither a load nor a register in the smaller tile.
-        if (uint32_t(args.end_ptr[row]) <= CAPACITY / 2) {
+        const int end = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
+        if (valid_row_length(end, args.vocab_size) && uint32_t(end) <= CAPACITY / 2) {
             bounded_topk_body<Index, CAPACITY / 2, THREADS, SKIP_LONG, FIXED_STEPS,
                               PIPELINE, MERGE_PARTIAL, WRITE_PARTIAL>(args, row);
             return;
         }
     }
-    constexpr bool zero_fast = NARROW_K2048 && !PIPELINE && CAPACITY == 8192;
     bounded_topk_body<Index, CAPACITY, THREADS, SKIP_LONG, FIXED_STEPS, PIPELINE, MERGE_PARTIAL,
-                      WRITE_PARTIAL, false, zero_fast>(args, row);
+                      WRITE_PARTIAL, false, RAW_LOW_WAVE>(args, row);
 }
 
-template<uint32_t CAPACITY, uint32_t THREADS, bool PIPELINE>
-__global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2)
-void bounded_topk_above(TopkSelectArgs args, uint32_t split) {
-    bounded_topk_body<int32_t, CAPACITY, THREADS, false, true, PIPELINE>(
-        args, blockIdx.x, RowLengthWindow::above(split));
-}
+constexpr uint32_t K512_SHORT_SUBSET_CAPACITY = 1024;
 
 template<uint32_t CAPACITY, uint32_t THREADS, bool MERGE>
-__global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2)
+__global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, (THREADS == 1024 && (MERGE || CAPACITY >= 32768)) ? 1 : 2)
 void bounded_split_with_short_rows(TopkSelectArgs args) {
     const uint32_t row = MERGE ? blockIdx.x : blockIdx.x / args.ppu_split_count;
     const uint32_t length = args.end_ptr[row];
@@ -490,104 +584,37 @@ void bounded_split_with_short_rows(TopkSelectArgs args) {
         }
         return;
     }
-    bounded_topk_body<int32_t, CAPACITY, THREADS, false, true, false, MERGE, !MERGE>(args);
+    bounded_topk_body<int32_t, CAPACITY, THREADS, false, true, true, MERGE, !MERGE>(args);
 }
 
-constexpr uint32_t K512_SHORT_SUBSET_CAPACITY = 1024;
-
-constexpr uint32_t K512_TAIL_WARP_CAPACITY = 768;
-
-constexpr uint32_t K512_TAIL_THREADS = 256;
-constexpr uint32_t K512_TAIL_ROWS_PER_CTA = K512_TAIL_THREADS / 32;
-
-__global__ PPU_FP32_LAUNCH_BOUNDS(K512_TAIL_THREADS, 2)
-void bounded_k512_tail_warp_rows(TopkSelectArgs args, uint32_t split) {
-    const uint32_t row = blockIdx.x * K512_TAIL_ROWS_PER_CTA + threadIdx.x / 32;
+__global__ PPU_FP32_LAUNCH_BOUNDS(256, 2)
+void bounded_k512_short_subset(TopkSelectArgs args, uint32_t split) {
+    const uint32_t row = blockIdx.x * K512_SHORT_ROWS_PER_CTA + threadIdx.x / 32;
     if (row >= args.batch_size) return;
-    const int end = args.end_ptr[row];
+    const int end = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
     if (end < 0 || uint32_t(end) > args.vocab_size) {
         if ((threadIdx.x & 31u) == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
         return;
     }
     if (RowLengthWindow::up_to(split).contains(uint32_t(end)))
-        bounded_topk_body<int32_t, K512_TAIL_WARP_CAPACITY, 32, true, true>(args, row);
+        bounded_topk_body<int32_t, K512_SHORT_SUBSET_CAPACITY, 32, true, true, false>(args, row);
 }
 
-template<bool PACKED_SHORT>
-__global__ PPU_FP32_LAUNCH_BOUNDS(K512_TAIL_THREADS, 2)
-void bounded_topk_single_tail(TopkSelectArgs args, uint32_t split) {
-    const int end = args.end_ptr[blockIdx.x];
-    if (!valid_row_length(end, args.vocab_size)) return;
-    const uint32_t length = end;
-    if constexpr (PACKED_SHORT) {
-        if (!RowLengthWindow::above(split).contains(length)) return;
-    } else if (write_bounded_short_groups<int32_t, K512_TAIL_THREADS>(args)) {
-        return;
-    }
-    if (length <= 8192u) {
-        bounded_topk_body<int32_t, 8192, K512_TAIL_THREADS, true, true>(args);
-        return;
-    }
-    bounded_topk_body<int32_t, 8192, K512_TAIL_THREADS, true, true, false, false, false, true>(args);
-}
-
-__global__ PPU_FP32_LAUNCH_BOUNDS(64, 2)
-void bounded_k512_short_subset(TopkSelectArgs args, uint32_t split) {
-    const uint32_t first = blockIdx.x * K512_SHORT_ROWS_PER_CTA;
-    const uint32_t count = min(K512_SHORT_ROWS_PER_CTA, args.batch_size - first);
-    const uint32_t lane = threadIdx.x & 31u;
-    // Both warps see the same active rows and skip the shared rank path together.
-    const int end = lane < count ? args.end_ptr[first + lane] : 0;
-    const bool invalid = lane < count && (end < 0 || uint32_t(end) > args.vocab_size);
-    if (invalid) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-    uint32_t active = __ballot_sync(0xffffffffu, lane < count && !invalid &&
-                                   RowLengthWindow::up_to(split).contains(uint32_t(end)));
-    while (active) {
-        const uint32_t row = first + uint32_t(__ffs(active) - 1);
-        active &= active - 1;
-        bounded_topk_body<int32_t, K512_SHORT_SUBSET_CAPACITY, 64, true, true>(args, row);
-        // The next active row reuses the current row's shared rank storage.
-        __syncthreads();
-    }
-}
-
-template<bool SKIP_LONG = false>
 __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2)
-void bounded_k512_medium_rows(TopkSelectArgs args, uint32_t split) {
-    if constexpr (SKIP_LONG) {
-        const int end = args.end_ptr[blockIdx.x];
-        if (!valid_row_length(end, args.vocab_size) || !RowLengthWindow::up_to(split).contains(uint32_t(end))) return;
-    }
-    if (write_bounded_short_groups<int32_t, 512>(args)) return;
-    if (uint32_t(args.end_ptr[blockIdx.x]) <= 8192u) {
-        bounded_topk_body<int32_t, 8192, 512, SKIP_LONG, true, false, false,
-                          false, false, false, true>(args);
+void bounded_k512_medium_rows(TopkSelectArgs args, uint32_t bounds) {
+    const auto window = RowLengthWindow::unpack_short(bounds);
+    const int end = args.end_ptr[blockIdx.x];
+    if (!valid_row_length(end, args.vocab_size) || !window.contains(uint32_t(end))) return;
+    if (window.min_inclusive <= args.topk && write_bounded_short_groups<int32_t, 512>(args)) return;
+    if (uint32_t(end) <= 8192u) {
+        bounded_topk_body<int32_t, 8192, 512, true, true, false, false,
+                          false, false, true>(args);
     } else {
-        bounded_topk_body<int32_t, 16384, 512, SKIP_LONG, true, false, false,
-                          false, false, false, true>(args);
+        bounded_topk_body<int32_t, 16384, 512, true, true, false, false,
+                          false, false, true>(args);
     }
-}
-
-template<typename Index>
-__global__ PPU_FP32_LAUNCH_BOUNDS(256, 2)
-void bounded_short_register256(TopkSelectArgs args) {
-    if (args.end_ptr[blockIdx.x] >= 8192) return;
-    bounded_topk_body<Index, 8192, 256>(args);
 }
 
 }  // namespace
-
-template<uint32_t CAPACITY, uint32_t THREADS = CAPACITY / 32, bool GROUP_SHORT = false>
-__global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2)
-void bounded_topk_kernel_low_wave(TopkSelectArgs args) {
-    const bool reverse = GROUP_SHORT && args.end_ptr && args.end_ptr[0] > args.end_ptr[args.batch_size - 1];
-    const uint32_t row = reverse ? args.batch_size - 1 - blockIdx.x : blockIdx.x;
-    if constexpr (GROUP_SHORT) {
-        if (write_bounded_short_groups<int32_t, THREADS>(args, row)) return;
-    }
-    bounded_topk_body<int32_t, CAPACITY, THREADS, false, true, true, false,
-                      false, false, true, true>(args, row);
-}
-
 
 }  // namespace topk_select_fp32

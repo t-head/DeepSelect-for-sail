@@ -6,10 +6,24 @@
 
 namespace topk_select_fp32 {
 
-enum class WideSampleMode { automatic, grouped };
+enum class RegBitplaneMode {
+    standard,
+    low_wave_medium,
+    low_wave_narrow,
+    high_wave_narrow,
+    medium_k512,
+    split_merge,
+};
 
-void plan_register_split(KernelSequence& sequence, const TopkSelectArgs& args);
-void plan_wide_sample(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy, WideSampleMode mode);
+enum class StreamExactMode {
+    arch_stream,
+    fixed_k512,
+    sglang_stream,
+};
+
+void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, RegBitplaneMode mode, uint32_t exec_units);
+void plan_register_split(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t exec_units);
+void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
 void plan_short_identity(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t exec_units);
 bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
@@ -33,6 +47,8 @@ constexpr uint32_t SGLANG_WORKSPACE_WORDS = 8 + 2 * SGLANG_SAMPLE_CAPACITY;
 constexpr uint32_t SGLANG_SPLIT_HIST_WORDS = 4096;
 constexpr uint32_t SGLANG_SPLIT_CTRL_WORDS = 16;
 constexpr uint32_t SGLANG_SPLIT_EXTRA_WORDS = SGLANG_SPLIT_HIST_WORDS + SGLANG_SPLIT_CTRL_WORDS;
+// Per-row flag (1 word) + overflow interval descriptor (4 words) for hot/cold stream split.
+constexpr uint32_t STREAM_OVERFLOW_WORDS_PER_ROW = 5;
 
 template<typename Index>
 inline bool sglang_adaptive_layout(const TopkSelectArgs& args, uint32_t num_cus) {
@@ -62,51 +78,39 @@ inline bool use_midwidth_tail_cta(const TopkSelectArgs& args, uint32_t num_cus) 
 template<typename Index>
 inline bool use_k2048_midwidth_exact(const TopkSelectArgs& args, uint32_t num_cus) {
     const bool lower_waves = args.batch_size >= 2u * num_cus && args.batch_size < 4u * num_cus &&
-        args.vocab_size >= 6u * SGLANG_SAMPLE_CAPACITY &&
         (args.batch_size >= 3u * num_cus || args.vocab_size <= 7u * SGLANG_SAMPLE_CAPACITY);
-    const bool higher_waves = args.batch_size > 16u * num_cus && args.batch_size <= 24u * num_cus &&
-        args.vocab_size >= 61440u;
-    const bool existing_waves = args.batch_size >= 4u * num_cus && (args.batch_size < 8u * num_cus ||
+    const bool existing_waves = args.batch_size >= 4u * num_cus &&
+        ((args.batch_size < 8u * num_cus && args.vocab_size <= 65536u) ||
          (args.batch_size <= 16u * num_cus && args.vocab_size >= 6u * SGLANG_SAMPLE_CAPACITY &&
-          (args.vocab_size <= 13u * 4096u || args.vocab_size >= 7u * SGLANG_SAMPLE_CAPACITY)));
+          args.vocab_size <= 13u * 4096u) ||
+         (args.batch_size >= 12u * num_cus && args.batch_size <= 24u * num_cus && args.vocab_size <= 65536u));
     return sizeof(Index) == 4 && args.topk == 2048 && args.vocab_size >= 32768 && args.vocab_size <= 65536 &&
-        (lower_waves || existing_waves || higher_waves || use_midwidth_tail_cta(args, num_cus)) &&
+        (lower_waves || existing_waves || use_midwidth_tail_cta(args, num_cus)) &&
         sglang_adaptive_layout<Index>(args, num_cus);
 }
 
 template<typename Index>
-inline bool use_k2048_low_wave_exact(const TopkSelectArgs& args, uint32_t num_cus) {
-    const bool sparse_grid = args.batch_size >= num_cus / 4 && args.batch_size <= num_cus / 2;
-    const bool two_wave_grid = args.batch_size >= num_cus && args.batch_size < 2u * num_cus;
-    return sizeof(Index) == 4 && args.topk == 2048 &&
-        (sparse_grid || two_wave_grid) &&
-        args.vocab_size > 65536 && args.vocab_size <= 81920 && sglang_adaptive_layout<Index>(args, num_cus);
+inline bool use_k2048_low_wave_exact(const TopkSelectArgs&, uint32_t) {
+    return false;
 }
 
 template<typename Index>
 inline bool use_k2048_large_prefill_exact(const TopkSelectArgs& args, uint32_t num_cus) {
-    const bool middle_width = args.vocab_size > 32768u && args.vocab_size <= 65536u;
-    const bool wide = args.vocab_size >= 81920u && args.vocab_size < 98304u;
-    return sizeof(Index) == 4 && args.topk == 2048 && args.batch_size >= 192u * num_cus &&
-           (middle_width || wide) && sglang_adaptive_layout<Index>(args, num_cus);
+    return sizeof(Index) == 4 && args.topk == 2048 && args.batch_size >= 64u * num_cus &&
+           args.vocab_size > 2u * SGLANG_SAMPLE_CAPACITY && sglang_adaptive_layout<Index>(args, num_cus);
 }
 
 void plan_fixed_prefill_short_rows(KernelSequence& sequence, const TopkSelectArgs& args);
 void plan_bounded_short_16k(KernelSequence& sequence, const TopkSelectArgs& args);
 
-template<typename Index>
-void plan_bounded_short_subset(KernelSequence& sequence, const TopkSelectArgs& args);
+void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
+void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
 
-template<typename Index>
-void plan_sglang_topk(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
-
-constexpr uint32_t FIXED_RADIX_RESIDENT_CAPACITY = 10240;
-constexpr uint32_t FIXED_MEDIUM_RADIX_MAX_END = 8192;
 constexpr uint32_t K512_SHORT_ROWS_PER_CTA = 8;
-void plan_register_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, bool split_short_rows = false);
+void plan_register_bitplane(KernelSequence& sequence, const TopkSelectArgs& args);
 void plan_fixed_low_wave_medium(KernelSequence& sequence, const TopkSelectArgs& args);
-void plan_fixed_bounded_long_subset(KernelSequence& sequence, const TopkSelectArgs& args);
-void plan_fixed_bounded_8k_subsets(KernelSequence& sequence, const TopkSelectArgs& args);
-void plan_fixed_radix_topk(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
+void plan_fixed_low_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
+void plan_fixed_high_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
+void plan_fixed_medium_k512(KernelSequence& sequence, const TopkSelectArgs& args);
 
 } // namespace topk_select_fp32
