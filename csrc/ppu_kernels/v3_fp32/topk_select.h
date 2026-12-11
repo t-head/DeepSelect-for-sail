@@ -65,7 +65,9 @@ inline LaunchPlan select_public_plan(const TopkSelectArgs& args, const ArchPolic
                              policy.waves(args.batch_size) <= policy.split_max_waves;
     if (args.batch_size && split_batch && args.vocab_size >= 65536 && args.topk <= 1024) {
         uint32_t splits = 1;
-        while (splits < 32 && splits * 2 * args.batch_size <= num_multiprocessors &&
+        const uint32_t max_ctas = (policy.use_tuned_public && args.batch_size > 1 && args.vocab_size >= 262144)
+            ? (2u * num_multiprocessors) : num_multiprocessors;
+        while (splits < 32 && splits * 2 * args.batch_size <= max_ctas &&
                splits * 2 * 8192 <= args.vocab_size)
             splits *= 2;
         if (splits > 1)
