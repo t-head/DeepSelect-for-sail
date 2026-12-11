@@ -14,7 +14,7 @@
 namespace topk_select_fp32 {
 
 enum class Backend {
-    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix, sampler,
+    row_cta, row_split_merge, public_short_tile, histogram, wide_sample, bounded, register_split, fixed_radix,
     indexer_stream
 };
 
@@ -23,7 +23,6 @@ struct LaunchPlan {
     uint32_t num_splits;
     int64_t workspace_words;
     WideSampleMode sample_mode = WideSampleMode::automatic;
-    SamplerRoute sampler_route = SamplerRoute::none;
 };
 
 template<typename Index>
@@ -337,9 +336,6 @@ void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectA
             }
             plan_register_bitplane(sequence, args);
             return;
-        case Backend::sampler:
-            plan_sampler_kernels<Index>(sequence, plan.sampler_route, args);
-            return;
         case Backend::public_short_tile:
             if (plan_public_short_tile<Index>(sequence, args, policy)) return;
             [[fallthrough]];
@@ -406,9 +402,12 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
     constexpr LaunchPlan single_row{Backend::row_cta, 1, 0};
     if (sampler.route != SamplerRoute::none) {
         ExecutionPlan result{BackendDomain::sampler, {}, std::nullopt};
-        const LaunchPlan launch{Backend::sampler, 1, sampler.workspace_words, WideSampleMode::automatic, sampler.route};
-        plan_kernel_sequence<Index>(result.primary, launch, args, policy);
-        if (launch.workspace_words)
+        result.primary.num_splits = 1;
+        result.primary.workspace_words = sampler.workspace_words;
+        auto sampler_args = args;
+        sampler_args.ppu_split_count = 1;
+        plan_sampler_kernels<Index>(result.primary, sampler, sampler_args);
+        if (sampler.workspace_words)
             plan_kernel_sequence<Index>(result.oom.emplace(), single_row, args, policy);
         return result;
     }
