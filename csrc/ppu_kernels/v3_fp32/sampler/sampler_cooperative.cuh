@@ -664,7 +664,69 @@ __device__ void write_sorted(TopkSelectArgs args, const Row* state, uint32_t cou
     }
 }
 
-template<typename Index, bool LARGE = false>
+// The collector can retain more than k strictly-greater candidates. Select
+// the exact kth key before writing, without ordering the selected values.
+template<typename Index>
+__device__ void write_unsorted_topk(TopkSelectArgs args, const Row* state) {
+    constexpr uint32_t WARPS = THREADS / 32;
+    constexpr uint32_t ITEMS = FINISH_CAPACITY_MULTIPLIER * 1024 / THREADS;
+    static_assert(ITEMS <= 32);
+    __shared__ RowShared<WARPS, false> scratch;
+    const auto* pairs = reinterpret_cast<const uint64_t*>(state + 1);
+    const uint32_t count = state->greater;
+    const uint32_t thread = threadIdx.x, warp = thread / 32, lane = thread % 32;
+    uint32_t planes[32]{};
+    uint32_t candidates = 0, lo = UINT32_MAX, hi = 0;
+    #pragma unroll
+    for (uint32_t item = 0; item < ITEMS; ++item) {
+        const uint32_t i = item * THREADS + thread;
+        if (i < count) {
+            const uint32_t bits = uint32_t(pairs[i] >> 32);
+            // Match write_sorted's key ordering, including signed zero.
+            const uint32_t key = bits ^ ((bits >> 31) ? 0xffffffffu : 0x80000000u);
+            planes[item] = key;
+            candidates |= 1u << item;
+            lo = min(lo, key);
+            hi = max(hi, key);
+        }
+    }
+    lo = __reduce_min_sync(0xffffffffu, lo);
+    hi = __reduce_max_sync(0xffffffffu, hi);
+    if (lane == 0) {
+        scratch.minima[warp] = lo;
+        scratch.maxima[warp] = hi;
+    }
+    __syncthreads();
+    lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? scratch.minima[lane] : UINT32_MAX);
+    hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? scratch.maxima[lane] : 0u);
+
+    uint32_t accepted = 0, remaining = args.topk, population = count;
+    if (lo != hi) {
+        transpose_radix_keys(planes);
+        select_digit<30, WARPS, false, false, true, false>(
+            planes, scratch, 31 - __clz(lo ^ hi), warp, lane, candidates,
+            accepted, remaining, population, nullptr, 0);
+    }
+    // After selection, candidates are all tied at the boundary. Keep just
+    // enough in thread/item order, the same order as the stable block sort.
+    const auto prefix = topk_select_common::block_prefix(
+        scratch.counts[0], (__popc(accepted) << 16) | __popc(candidates));
+    const uint32_t prior_ties = min(remaining, prefix.exclusive & 0xffffu);
+    const uint32_t extra = min(remaining - prior_ties, uint32_t(__popc(candidates)));
+    for (uint32_t i = 0; i < extra; ++i) {
+        accepted |= candidates & (0u - candidates);
+        candidates &= candidates - 1;
+    }
+    uint32_t dest = (prefix.exclusive >> 16) + prior_ties;
+    while (accepted) {
+        const uint32_t item = __ffs(accepted) - 1;
+        const uint64_t pair = pairs[item * THREADS + thread];
+        write_value_index<Index>(args, blockIdx.x, dest++, uint32_t(pair), uint32_t(pair >> 32));
+        accepted &= accepted - 1;
+    }
+}
+
+template<typename Index, bool LARGE = false, bool UNORDERED = false>
 __global__ void finish_pivot_candidates(TopkSelectArgs args) {
     const Row* state = row_state(args, blockIdx.x);
     if (state->nan) {
@@ -681,7 +743,7 @@ __global__ void finish_pivot_candidates(TopkSelectArgs args) {
         bool differs = false;
         for (uint32_t i = threadIdx.x; i < state->greater; i += THREADS)
             differs |= canonical_key_from_bits(uint32_t(pairs[i] >> 32)) != first;
-        if (!args.sorted_value || !__syncthreads_or(differs)) {
+        if (UNORDERED || !__syncthreads_or(differs)) {
             uint32_t row = blockIdx.x;
             const uint32_t equal_offset = PIVOT_GREATER_CAPACITY_MULTIPLIER * args.topk;
             for (uint32_t i = threadIdx.x; i < count; i += THREADS) {
@@ -690,6 +752,10 @@ __global__ void finish_pivot_candidates(TopkSelectArgs args) {
             }
             return;
         }
+    }
+    if constexpr (UNORDERED) {
+        write_unsorted_topk<Index>(args, state);
+        return;
     }
     __shared__ union {
         CandidateSort<1024>::TempStorage small;
@@ -810,7 +876,10 @@ void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args) 
         }
         dim3 tiles((args.vocab_size + tile - 1) / tile, args.batch_size);
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
-        sequence.add(pivot::finish_pivot_candidates<Index, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        if (args.sorted_value)
+            sequence.add(pivot::finish_pivot_candidates<Index, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        else
+            sequence.add(pivot::finish_pivot_candidates<Index, LARGE, true>, args.batch_size, pivot::THREADS, 0, args);
         uint32_t groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
         sequence.add(pivot::retry_rows<Index, rows_per_retry, scan_threads>, groups, 512, 0, args, mask_stride);
     };
