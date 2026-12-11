@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sampler.cuh"
+#include "../topk_select_public.cuh"
 #include "ppu_kernels/utils.cuh"
 
 namespace topk_select_fp32::bucket {
@@ -731,9 +732,10 @@ __device__ __forceinline__ void recover_greater_mask(
     Kernel::select(args, smem, row, FlaggedCandidates{scores, masks, words, column});
 }
 
-template<typename Kernel, uint32_t ScanThreads>
+template<typename Kernel, uint32_t ScanThreads, typename FullRow>
 __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel::Shared& smem,
-                                            const Row* state, uint32_t row, uint32_t mask_stride) {
+                                            const Row* state, uint32_t row, uint32_t mask_stride,
+                                            const FullRow& full_row) {
     // The parallel collectors count all qualifying values. If every higher
     // pair fit in the reserve, those pairs already contain the exact TopK.
     const uint32_t greater = state->greater;
@@ -756,19 +758,17 @@ __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel
         };
         Kernel::write_pairs(args, smem, row, pairs);
     } else {
-        const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
-        Kernel::select(args, smem, row, RowScores{scores, args.vocab_size});
+        full_row(row);
     }
 }
 
-template<typename Index, int ROWS, uint32_t ScanThreads>
-__global__ __launch_bounds__(512, 1) void retry_rows(TopkSelectArgs args, uint32_t mask_stride) {
-    using Kernel = ExactRecovery<Index, 1024>;
-    __shared__ typename Kernel::Shared smem;
+template<typename Kernel, int ROWS, uint32_t ScanThreads, typename FullRow>
+__device__ __forceinline__ void retry_rows_impl(TopkSelectArgs args, uint32_t mask_stride,
+                                               typename Kernel::Shared& smem, const FullRow& full_row) {
     if constexpr (ROWS == 1) {
         const Row* state = row_state(args, blockIdx.x);
         if (state->nan || !needs_retry(*state, args.topk)) return;
-        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride);
+        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, full_row);
     } else {
         static_assert(ROWS <= 32);
         // One warp checks a group at once. Only uncertified rows pay for a rescan.
@@ -787,12 +787,42 @@ __global__ __launch_bounds__(512, 1) void retry_rows(TopkSelectArgs args, uint32
         __syncthreads();
         for (uint32_t mask = retries; mask; mask &= mask - 1) {
             const uint32_t row = first + __ffs(mask) - 1;
-            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride);
+            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride, full_row);
             __syncthreads();
         }
     }
 }
 
+template<typename Index, int ROWS, uint32_t ScanThreads, bool Streaming = false, bool Sorted = false>
+__global__ __launch_bounds__(512, 1) void retry_rows(TopkSelectArgs args, uint32_t mask_stride) {
+    using Kernel = ExactRecovery<Index, 1024>;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    if constexpr (Streaming) {
+        using Config = TopkSelectConfig<float, Index, Sorted, false, true, 1024, 512, 1, 8192, 4096, 3>;
+        using Scan = TopkSelectKernelFP32<Config>;
+        __shared__ union {
+            typename Kernel::Shared recovery;
+            typename Scan::SharedMemoryPlanBase scan;
+        } workspace;
+        // Reuse the async row selector when neither saved candidates nor the
+        // collector mask can recover the exact answer.
+        auto* scan = &workspace.scan;
+        auto full_row = [=](uint32_t row) {
+            Scan::template topk_select_kernel_devfunc<false>(args, *scan, row);
+        };
+        retry_rows_impl<Kernel, ROWS, ScanThreads>(args, mask_stride, workspace.recovery, full_row);
+    } else
+#endif
+    {
+        __shared__ typename Kernel::Shared smem;
+        auto* recovery = &smem;
+        auto full_row = [=](uint32_t row) {
+            const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+            Kernel::select(args, *recovery, row, RowScores{scores, args.vocab_size});
+        };
+        retry_rows_impl<Kernel, ROWS, ScanThreads>(args, mask_stride, smem, full_row);
+    }
+}
 }  // namespace pivot
 
 template<typename Index>
@@ -812,6 +842,15 @@ void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args) 
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates<Index, LARGE>, args.batch_size, pivot::THREADS, 0, args);
         uint32_t groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
+        if constexpr (!LARGE && sizeof(Index) == 4) {
+            if (args.topk == 1024 && args.vocab_size == 129280) {
+                if (args.sorted_value)
+                    sequence.add(pivot::retry_rows<Index, rows_per_retry, scan_threads, true, true>, groups, 512, 0, args, mask_stride);
+                else
+                    sequence.add(pivot::retry_rows<Index, rows_per_retry, scan_threads, true, false>, groups, 512, 0, args, mask_stride);
+                return;
+            }
+        }
         sequence.add(pivot::retry_rows<Index, rows_per_retry, scan_threads>, groups, 512, 0, args, mask_stride);
     };
     // Group sparse estimates once the score matrix is large enough for the
