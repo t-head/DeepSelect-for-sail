@@ -106,16 +106,25 @@ struct PublicRowSpec {
     uint32_t max_topk;
     uint32_t threads;
     uint32_t elements_per_round;
-    uint32_t reconstruct_threshold = 4096;
+    uint32_t init_elements;
+    uint32_t reconstruct_threshold;
+    bool allow_split = false;
 };
 
 inline constexpr PublicRowSpec kPublicSmall512T{
-    .max_topk = 512, .threads = 512, .elements_per_round = 8192};
+    .max_topk = 512, .threads = 512, .elements_per_round = 4096,
+    .init_elements = 4096, .reconstruct_threshold = 1024, .allow_split = true};
 inline constexpr PublicRowSpec kPublicLarge512T{
-    .max_topk = 1024, .threads = 512, .elements_per_round = 8192};
+    .max_topk = 1024, .threads = 512, .elements_per_round = 4096,
+    .init_elements = 4096, .reconstruct_threshold = 1024, .allow_split = true};
 inline constexpr PublicRowSpec kPublicCompact256T{
-    .max_topk = 1024, .threads = 256, .elements_per_round = 4096};
+    .max_topk = 1024, .threads = 256, .elements_per_round = 2048,
+    .init_elements = 2048, .reconstruct_threshold = 2048, .allow_split = false};
+inline constexpr PublicRowSpec kPublicK2048_512T{
+    .max_topk = 2048, .threads = 512, .elements_per_round = 2048,
+    .init_elements = 4096, .reconstruct_threshold = 2048, .allow_split = false};
 inline constexpr PublicRowSpec kPublicK4096_256T{
-    .max_topk = 4096, .threads = 256, .elements_per_round = 4096};
+    .max_topk = 4096, .threads = 256, .elements_per_round = 1024,
+    .init_elements = 4096, .reconstruct_threshold = 4096, .allow_split = false};
 
 }  // namespace topk_select_fp32
