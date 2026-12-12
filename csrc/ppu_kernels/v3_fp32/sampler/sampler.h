@@ -14,6 +14,7 @@ struct SamplerPlan {
 };
 
 SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy);
+void plan_sampler_oom(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes);
 
 template<typename Index>
 void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, const TopkSelectArgs& args);

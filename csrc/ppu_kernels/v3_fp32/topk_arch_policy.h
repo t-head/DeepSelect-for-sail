@@ -42,7 +42,9 @@ struct ArchPolicy {
     }
 
     constexpr bool can_fit_static_smem(std::size_t bytes) const {
-        return bytes <= max_optin_smem_bytes;
+        // Both PPU 1.0 and 1.5 allocate static shared memory in 128-byte units.
+        constexpr uint32_t granularity = 128;
+        return bytes <= max_optin_smem_bytes / granularity * granularity;
     }
 
     constexpr float waves(uint32_t batch) const {

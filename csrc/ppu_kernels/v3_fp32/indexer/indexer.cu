@@ -218,7 +218,11 @@ void plan_register_split(KernelSequence& sequence, const TopkSelectArgs& args, u
         throw std::invalid_argument("unsupported Indexer merge capacity");
 }
 
-void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, RegBitplaneMode mode, uint32_t exec_units) {
+void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, RegBitplaneMode mode,
+                       const ArchPolicy& policy) {
+    // A bounded kernel can instantiate two tile sizes with distinct row scratch.
+    if (!policy.can_fit_static_smem(2 * sizeof(RowShared<32, true>)))
+        throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer");
     switch (mode) {
         case RegBitplaneMode::standard:
             plan_register_bitplane(sequence, args);
@@ -236,7 +240,7 @@ void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, Reg
             plan_fixed_medium_k512(sequence, args);
             return;
         case RegBitplaneMode::split_merge:
-            plan_register_split(sequence, args, exec_units);
+            plan_register_split(sequence, args, policy.sched_units);
             return;
     }
     throw std::invalid_argument("unsupported Indexer register bitplane mode");
@@ -247,6 +251,7 @@ void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, Reg
 #elif defined(PPU_TOPK_HISTOGRAM)
 
 #include <cassert>
+#include <kerutils/device/device.cuh>
 #include <stdexcept>
 #include <hggc_fp16.h>
 #include "indexer.h"
@@ -262,20 +267,41 @@ constexpr uint32_t kShortRowSplit = 2 * SGLANG_SAMPLE_CAPACITY;
 
 void plan_fixed_medium_k512(KernelSequence& sequence, const TopkSelectArgs& args);
 
+constexpr uint32_t kRefineThreads = 1024;
+
+template<uint32_t Threads>
+static bool can_fit_indexer_stream(const ArchPolicy& policy) {
+    using namespace indexer::detail;
+    // The midwidth and long kernels reuse one union, plus try_stream_smallk_1pass scratch.
+    constexpr size_t first = std::max(sizeof(Shared<Threads>), sizeof(StreamingHistogram<Threads>)) +
+                             sizeof(unsigned) * (6 + 2 * (Threads / 32));
+    return policy.can_fit_static_smem(std::max(first, refine_smem<kRefineThreads>));
+}
+
 static void append_stream_overflow_refine(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus) {
     if (args.batch_size > 0) {
-        sequence.add(indexer::stream_exact_overflow_refine<1024, int32_t>,
-                     std::min(args.batch_size, num_cus * 2u), 1024, 0, args);
+        sequence.add(indexer::stream_exact_overflow_refine<kRefineThreads, int32_t>,
+                     std::min(args.batch_size, num_cus * 2u), kRefineThreads, 0, args);
     }
 }
 
-void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus) {
+template<uint32_t Threads>
+static void plan_exact_topk(KernelSequence& sequence, const TopkSelectArgs& args) {
+    // The final row kernel replaces any tentative split or streaming plan.
+    sequence.num_splits = 1;
+    sequence.workspace_words = 0;
+    sequence.add(indexer::exact_topk<Threads, int32_t>, args.batch_size, Threads, 0, args);
+}
+
+void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
+    if (!can_fit_indexer_stream<1024>(policy)) return plan_indexer_stream(sequence, args, policy);
+    const auto num_cus = policy.sched_units;
     const bool unaligned = !fixed_radix_input_aligned(args);
     if (unaligned) {
         if (args.batch_size < 2u * num_cus)
-            sequence.add(indexer::exact_topk<512, int32_t>, args.batch_size, 512, 0, args);
+            plan_exact_topk<512>(sequence, args);
         else
-            sequence.add(indexer::exact_topk<256, int32_t>, args.batch_size, 256, 0, args);
+            plan_exact_topk<256>(sequence, args);
         return;
     }
     if (args.vocab_size > 65536 && args.batch_size >= 64u * num_cus && args.end_ptr &&
@@ -313,7 +339,9 @@ void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args
     append_stream_overflow_refine(sequence, args, num_cus);
 }
 
-void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& a, uint32_t num_cus) {
+void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& a, const ArchPolicy& policy) {
+    if (!can_fit_indexer_stream<1024>(policy)) return plan_indexer_stream(sequence, a, policy);
+    const auto num_cus = policy.sched_units;
     using Index = int32_t;
     const bool compact_rank = a.topk <= SGLANG_LOCAL_CAPACITY / 2;
     const uintptr_t output_start = reinterpret_cast<uintptr_t>(a.output_index);
@@ -324,11 +352,6 @@ void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& a, uint3
     if (use_k2048_large_prefill_exact<Index>(a, num_cus)) {
         plan_bounded_short_16k(sequence, a);
         sequence.add(indexer::stream_exact_long_subset<int, ExactLongSpec{}>, a.batch_size, 256, 0, a, kShortRowSplit + 1);
-        append_stream_overflow_refine(sequence, a, num_cus);
-        return;
-    }
-    if (use_k2048_low_wave_exact<Index>(a, num_cus)) {
-        sequence.add(indexer::stream_exact_midwidth<1024, Index>, a.batch_size, 1024, 0, a);
         append_stream_overflow_refine(sequence, a, num_cus);
         return;
     }
@@ -361,7 +384,7 @@ void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& a, uint3
             sequence.add(indexer::stream_exact_midwidth<512, Index>, a.batch_size, 512, 0, a);
             append_stream_overflow_refine(sequence, a, num_cus);
         } else {
-            sequence.add(indexer::exact_topk<256, Index>, a.batch_size, 256, 0, a);
+            plan_exact_topk<256>(sequence, a);
         }
     } else if (!compact_rank && adaptive && a.batch_size >= 8u * num_cus &&
                a.vocab_size >= 32768 && a.vocab_size < 131072) {
@@ -375,9 +398,9 @@ void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& a, uint3
         sequence.add(indexer::stream_exact_long_subset<int, ExactLongSpec{}>, a.batch_size, 256, 0, a, a.vocab_size > 32768 ? kShortRowSplit + 1 : 0);
         append_stream_overflow_refine(sequence, a, num_cus);
     } else if (a.batch_size >= 4 * num_cus) {
-        sequence.add(indexer::exact_topk<256, Index>, a.batch_size, 256, 0, a);
+        plan_exact_topk<256>(sequence, a);
     } else {
-        sequence.add(indexer::exact_topk<1024, Index>, a.batch_size, 1024, 0, a);
+        plan_exact_topk<1024>(sequence, a);
     }
 }
 
@@ -397,14 +420,19 @@ static void append_sample_recover_m2(KernelSequence& sequence, const TopkSelectA
     sequence.add(indexer::sample_recover_m2_single<512, IN_PLACE>, std::min(a.batch_size, desired_grid), 512, 0, a);
 }
 
-void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, uint32_t num_cus) {
+void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, const ArchPolicy& policy) {
+    // The largest step is split recovery: refinement plus failed_chunk, is_fail,
+    // nf_shared and four parameters shared by the two stages.
+    constexpr size_t recovery = indexer::detail::refine_smem<512> +
+        256 * (sizeof(unsigned) + sizeof(uint8_t)) + 5 * sizeof(unsigned);
+    if (!policy.can_fit_static_smem(recovery)) return plan_indexer_stream(sequence, a, policy);
+    const auto num_cus = policy.sched_units;
     using Index = int32_t;
     const uintptr_t output_start = reinterpret_cast<uintptr_t>(a.output_index);
     const bool adaptive_layout = sglang_adaptive_layout<Index>(a, num_cus);
     if (a.ppu_split_count > 1) {
         if (a.topk == 2048 && !a.return_value && !a.sorted_value && !a.sorted_index && adaptive_layout) {
-            const bool bimodal_large = a.batch_size >= 64u && a.batch_size <= 512u;
-            if (bimodal_large && a.vocab_size <= 262144u) {
+            if (indexer::use_bimodal_short_rows(a)) {
                 sequence.add(indexer::sample_pivot<512, 4096>, a.batch_size, 512, 0, a);
             } else if (a.vocab_size <= 262144u) {
                 sequence.add(indexer::sample_pivot<1024, 4096>, a.batch_size, 1024, 0, a);
@@ -413,7 +441,7 @@ void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, uint
             } else {
                 sequence.add(indexer::sample_pivot<1024>, a.batch_size, 1024, 0, a);
             }
-            if (bimodal_large) {
+            if (indexer::use_balanced_collect(a)) {
                 const uint32_t max_tiles = static_cast<uint32_t>(
                     std::min<uint64_t>(uint64_t(num_cus) * 4u,
                                        uint64_t(a.batch_size) * ((a.vocab_size + 4095u) / 4096u)));
@@ -425,7 +453,7 @@ void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, uint
             sequence.add(indexer::sample_finish_certified<512>, std::min(a.batch_size, num_cus * 2u), 512, 0, a);
             append_sample_recover_m2<false>(sequence, a, num_cus);
         } else {
-            sequence.add(indexer::exact_topk<1024, Index>, a.batch_size, 1024, 0, a);
+            plan_exact_topk<1024>(sequence, a);
         }
         return;
     }
@@ -450,24 +478,17 @@ void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, uint
     append_sample_recover_m2<true>(sequence, a, num_cus);
 }
 
-template<uint32_t Threads>
-static bool can_fit_indexer_stream(const ArchPolicy& policy) {
-    using Shared = indexer::detail::Shared<Threads>;
-    using Histogram = indexer::detail::StreamingHistogram<Threads>;
-    return policy.can_fit_static_smem(sizeof(Shared) + sizeof(Histogram));
-}
-
 bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
     if (policy.can_fit_static_smem(sizeof(indexer::detail::Shared<1024>)) && policy.waves(args.batch_size) < 4.0f) {
-        sequence.add(indexer::exact_topk<1024, int32_t>, args.batch_size, 1024, 0, args);
+        plan_exact_topk<1024>(sequence, args);
         return true;
     }
     if (policy.can_fit_static_smem(sizeof(indexer::detail::Shared<512>)) && policy.waves(args.batch_size) <= policy.wide_cta_max_waves) {
-        sequence.add(indexer::exact_topk<512, int32_t>, args.batch_size, 512, 0, args);
+        plan_exact_topk<512>(sequence, args);
         return true;
     }
     if (policy.can_fit_static_smem(sizeof(indexer::detail::Shared<256>))) {
-        sequence.add(indexer::exact_topk<256, int32_t>, args.batch_size, 256, 0, args);
+        plan_exact_topk<256>(sequence, args);
         return true;
     }
     return false;
@@ -475,6 +496,10 @@ bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, cons
 
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args,
                             const ArchPolicy& policy) {
+    // streaming_exact loads full vectors with uint4 on every row.
+    if (reinterpret_cast<uintptr_t>(args.input) % 16 != 0 ||
+        (args.batch_size > 1 && args.stride_input_batch % 4 != 0))
+        return false;
     const auto add = [&]<uint32_t Threads>() {
         if (!can_fit_indexer_stream<Threads>(policy)) return false;
         sequence.num_splits = 1;
@@ -488,7 +513,7 @@ bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& arg
 }
 
 void plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy) {
-    if (!try_plan_indexer_stream(sequence, args, policy))
+    if (!try_plan_indexer_stream(sequence, args, policy) && !plan_indexer_oom(sequence, args, policy))
         throw std::runtime_error("DeepSelect PPU: insufficient static shared memory for Indexer");
 }
 
@@ -505,12 +530,12 @@ void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, 
         sequence.workspace_words = int64_t(args.batch_size) * splits * args.topk * 2;
         auto split_args = args;
         split_args.ppu_split_count = splits;
-        plan_register_split(sequence, split_args, policy.sched_units);
+        plan_reg_bitplane(sequence, split_args, RegBitplaneMode::split_merge, policy);
         return;
     }
     if (aligned_input && args.vocab_size <= std::min(policy.max_reg_bitplane_elems, 8192u) &&
         args.topk == 2048) {
-        plan_register_bitplane(sequence, args);
+        plan_reg_bitplane(sequence, args, RegBitplaneMode::standard, policy);
         return;
     }
     // Wide sampling needs the high-SMEM shared-memory layout. Other devices
@@ -522,11 +547,11 @@ void plan_generic_indexer(KernelSequence& sequence, const TopkSelectArgs& args, 
         sequence.workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1) + 2;
         auto coop_args = args;
         coop_args.ppu_split_count = 1;
-        plan_coop_wide_auto(sequence, coop_args, policy.sched_units);
+        plan_coop_wide_auto(sequence, coop_args, policy);
         return;
     }
     if (!aligned_input && policy.can_fit_static_smem(sizeof(indexer::detail::Shared<256>))) {
-        sequence.add(indexer::exact_topk<256, int32_t>, args.batch_size, 256, 0, args);
+        plan_exact_topk<256>(sequence, args);
         return;
     }
     plan_indexer_stream(sequence, args, policy);

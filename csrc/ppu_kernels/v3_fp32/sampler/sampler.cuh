@@ -331,6 +331,26 @@ struct LowVgprRecovery {
     }
 };
 
+// Workspace allocation failed before the normal sampler could scan for NaNs.
+// Unsorted rows are independent. Sorted rows share one pair of radix buffers.
+__global__ __launch_bounds__(LowVgprRecovery::THREADS) void recover_full_rows(
+    TopkSelectArgs args, uint32_t out_index_bytes) {
+    __shared__ LowVgprRecovery::Shared smem;
+    auto* scratch = static_cast<uint64_t*>(args.ppu_workspace);
+    for (uint32_t row = blockIdx.x; row < args.batch_size; row += gridDim.x) {
+        const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+        const RowScores input{scores, args.vocab_size};
+        bool nan = false;
+        input.visit<LowVgprRecovery::THREADS>([&](uint32_t bits, uint32_t) { nan |= is_nan_bits(bits); });
+        if (__syncthreads_or(nan)) {
+            signal_nan(args, row, out_index_bytes);
+            continue;
+        }
+        LowVgprRecovery::select(args, smem, row, out_index_bytes, input,
+                                scratch, args.sorted_value ? scratch + args.topk : nullptr);
+    }
+}
+
 }  // namespace topk_select_fp32::sampler
 
 namespace topk_select_fp32::small_k {
@@ -530,21 +550,26 @@ __device__ TopMask<ScanItems>* top_bucket_masks(const TopkSelectArgs& args, uint
     return reinterpret_cast<TopMask<ScanItems>*>(base) + uint64_t(row) * stride;
 }
 
+using SampleSort = cub::BlockRadixSort<uint32_t, THREADS, ITEMS>;
+struct SampleStorage {
+    SampleSort::TempStorage temp;
+    uint32_t ordered[TILE];
+};
+
 // Sampled ranks control the load per CTA. Only the full-row counts can
 // certify that the buckets contain all winners.
 static __global__ __launch_bounds__(THREADS) void sample_bounds(TopkSelectArgs args, uint32_t small_k) {
     const unsigned rank_numerator = small_k ? 5u : 3u;
     constexpr unsigned sample_low_bit = 16;
-    using Sort = cub::BlockRadixSort<uint32_t, THREADS, ITEMS>;
-    __shared__ typename Sort::TempStorage temp;
-    __shared__ uint32_t ordered[TILE];
+    __shared__ SampleStorage storage;
+    auto& ordered = storage.ordered;
     const auto* input = static_cast<const uint32_t*>(args.input) + uint64_t(blockIdx.x) * args.stride_input_batch;
     uint32_t keys[ITEMS];
     for (unsigned j = 0; j < ITEMS; ++j) {
         unsigned i = threadIdx.x + j * THREADS;
         keys[j] = census_key(input[sampler_column<TILE>(i, args.vocab_size, blockIdx.x)]);
     }
-    Sort(temp).SortDescendingBlockedToStriped(keys, sample_low_bit, 32);
+    SampleSort(storage.temp).SortDescendingBlockedToStriped(keys, sample_low_bit, 32);
     for (unsigned j = 0; j < ITEMS; ++j) ordered[threadIdx.x + j * THREADS] = keys[j];
     __syncthreads();
     auto rank_for_weight = [&](uint32_t weight) {
@@ -588,7 +613,7 @@ static __global__ __launch_bounds__(THREADS) void sample_bounds(TopkSelectArgs a
             #pragma unroll
             for (unsigned j = 0; j < ITEMS; ++j)
                 keys[j] = keys[j] < digit_base ? 0 : min(keys[j] - digit_base, digit_size) + 1;
-            Sort(temp).SortDescendingBlockedToStriped(keys, 0, sample_low_bit + 1);
+            SampleSort(storage.temp).SortDescendingBlockedToStriped(keys, 0, sample_low_bit + 1);
             for (unsigned j = 0; j < ITEMS; ++j) ordered[threadIdx.x + j * THREADS] = keys[j];
             __syncthreads();
         }
@@ -790,7 +815,7 @@ __device__ bool recover_from_buckets(TopkSelectArgs args, typename Kernel::Share
         if (!uniform && count > FINISH_SORT_CAPACITY) pending |= 1u << bin;
         prefix += count;
     }
-    if (prefix + 1 < args.topk) return false;
+    if (prefix < args.topk) return false;
     if (args.sorted_value && __popc(pending) > 1) return false;
 
     const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
@@ -812,7 +837,6 @@ __device__ bool recover_from_buckets(TopkSelectArgs args, typename Kernel::Share
                        scratch, scratch + slice.topk);
         __syncthreads();
     }
-    if (prefix < args.topk) return false;
     return true;
 }
 
@@ -1196,18 +1220,24 @@ __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel
     }
 }
 
+struct RetryStorage {
+    LowVgprRecovery::Shared smem;
+    uint32_t retries;
+};
+
 template<uint32_t RowsPerCta, uint32_t ScanThreads>
 __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, uint32_t packed_stride) {
     const uint32_t mask_stride = packed_stride >> 1;
     const uint32_t out_index_bytes = (packed_stride & 1u) ? 8u : 4u;
     using Kernel = LowVgprRecovery;
-    __shared__ typename Kernel::Shared smem;
+    __shared__ RetryStorage storage;
+    auto& smem = storage.smem;
     if constexpr (RowsPerCta == 1) {
         Row* state = row_state(args, blockIdx.x);
         if (state->nan || !needs_retry(*state, args.topk)) return;
         recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, out_index_bytes);
     } else {
-        __shared__ uint32_t retries;
+        auto& retries = storage.retries;
         const uint32_t first = blockIdx.x * RowsPerCta;
         if (threadIdx.x < 32) {
             const uint32_t row = first + threadIdx.x;

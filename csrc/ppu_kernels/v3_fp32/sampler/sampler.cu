@@ -21,13 +21,20 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         const bool scalar_best = k == 1;
         const bool beyond_top5 = k > 5 && k <= 32 && (tuned ? batch >= 64 : waves >= 2.0f);
         const bool top5_warp = k == 5 && (tuned ? batch >= 16 : waves >= 0.5f);
-        if (warp_batch && (scalar_best || beyond_top5 || top5_warp)) return {SamplerRoute::small_warp};
+        constexpr size_t warp_smem = sizeof(small_k::Candidate) * 32 * 32 + sizeof(uint32_t);
+        if (warp_batch && (scalar_best || beyond_top5 || top5_warp) && policy.can_fit_static_smem(warp_smem))
+            return {SamplerRoute::small_warp};
     }
 
     const bool bucket_waves = waves <= policy.sampler_buckets_waves;
     const bool small_bucket = args.sorted_value && k == 1024 && (tuned ? batch < 32 : bucket_waves);
     const bool large_bucket = k >= 2048 && k <= 4096 && (tuned ? batch <= 32 : bucket_waves);
-    if (batch && width <= 262144 && (small_bucket || large_bucket)) {
+    // Budget the largest step of each sequence independently of its OOM fallback.
+    constexpr size_t bucket_smem = std::max({
+        sizeof(bucket::SampleStorage),
+        sizeof(bucket::BucketSort<bucket::FINISH_SORT_CAPACITY>::TempStorage),
+        sizeof(sampler::LowVgprRecovery::Shared)});
+    if (batch && width <= 262144 && (small_bucket || large_bucket) && policy.can_fit_static_smem(bucket_smem)) {
         const auto capacity = bucket::RETAINED_MULTIPLIER * std::max(k, bucket::MIN_CAPACITY);
         int64_t words = sizeof(bucket::Header) / sizeof(uint32_t) + (bucket::BINS + 1) * capacity;
         const auto items = k == 1024 ? bucket::SMALL_K_SCAN_ITEMS : bucket::LARGE_K_SCAN_ITEMS;
@@ -36,7 +43,10 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         return {SamplerRoute::cooperative, int64_t(batch) * words, true};
     }
 
+    constexpr size_t pivot_smem = std::max(sizeof(pivot::CandidateSort<pivot::FINISH_CAPACITY_MAX>::TempStorage),
+                                           sizeof(pivot::RetryStorage));
     if (batch && (!tuned || batch >= 32) && batch <= 65535 && k >= 256 && k <= 1024 &&
+        policy.can_fit_static_smem(pivot_smem) &&
         width <= 1024 * k && width % 4 == 0) {
         const int64_t row_words = PIVOT_STATE_WORDS + PIVOT_WORDS_PER_K * k +
                                   pivot_mask_stride(width, batch, k);
@@ -45,6 +55,14 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
     }
 
     return {};
+}
+
+void plan_sampler_oom(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
+    // Both cooperative routes already budget LowVgprRecovery::Shared.
+    constexpr int64_t words_per_pair = sizeof(uint64_t) / sizeof(uint32_t);
+    sequence.workspace_words = args.sorted_value ? 2 * words_per_pair * args.topk : 0;
+    sequence.add(sampler::recover_full_rows, args.sorted_value ? 1u : args.batch_size,
+                 sampler::LowVgprRecovery::THREADS, 0, args, out_index_bytes);
 }
 
 template<typename Index>
