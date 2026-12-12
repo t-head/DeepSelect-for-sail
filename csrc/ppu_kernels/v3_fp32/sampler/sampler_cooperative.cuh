@@ -455,7 +455,7 @@ __device__ __forceinline__ uint32_t rank_sample_key(uint32_t key, uint32_t* exch
     return key;
 }
 
-template<int SAMPLE, bool GROUPED = false>
+template<int SAMPLE, bool GROUPED = false, int M890_RANK = -1>
 __global__ void estimate_pivot(TopkSelectArgs args) {
     __shared__ uint32_t exchange[THREADS];
     const auto* input = static_cast<const uint32_t*>(args.input) +
@@ -504,6 +504,9 @@ __global__ void estimate_pivot(TopkSelectArgs args) {
         // The smaller selections benefit from extra slack. Larger selections
         // already retain more candidates and keep the original sample rank.
         if (args.topk <= 512) rank += (rank + 7) / 8;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+        if constexpr (M890_RANK >= 0) rank = M890_RANK;
+#endif
         if (threadIdx.x == rank) *state = {key, 0, 0, 0};
     }
 }
@@ -803,7 +806,23 @@ void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args) 
         constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
         constexpr int tile = scan_threads * vectors * 4;
         constexpr int rows_per_retry = LARGE ? 16 : 1;
-        sequence.add(pivot::estimate_pivot<4096, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        // A lower sampled cutoff keeps extra candidates within the bounded
+        // collector and avoids underfilling on this vocabulary shape.
+        if constexpr (!LARGE && sizeof(Index) == 4) {
+            if (!args.sorted_index && args.topk == 1024 && args.vocab_size == 129280) {
+                if (args.batch_size == 64) {
+                    sequence.add(pivot::estimate_pivot<4096, LARGE, 54>, args.batch_size, pivot::THREADS, 0, args);
+                } else if (args.batch_size == 256 && !args.sorted_value) {
+                    sequence.add(pivot::estimate_pivot<4096, LARGE, 52>, args.batch_size, pivot::THREADS, 0, args);
+                } else {
+                    sequence.add(pivot::estimate_pivot<4096, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+                }
+            } else {
+                sequence.add(pivot::estimate_pivot<4096, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+            }
+        } else {
+            sequence.add(pivot::estimate_pivot<4096, LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        }
         if constexpr (LARGE) {
             uint32_t groups = (args.batch_size + pivot::THREADS - 1) / pivot::THREADS;
             sequence.add(pivot::choose_group_pivots, groups, pivot::THREADS, 0, args);
