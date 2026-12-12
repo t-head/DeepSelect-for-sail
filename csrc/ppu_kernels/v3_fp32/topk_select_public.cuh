@@ -99,6 +99,7 @@ public:
     static_assert(NUM_ELEMS_IN_INIT_WINDOW % NUM_ELEMS_PER_SEG == 0);
     static_assert(RECONSTRUCT_THRESHOLD >= MAX_TOPK);
     static_assert(MAX_TOPK + NUM_EXTRA_SLOTS <= 0xFFFFu);
+    static_assert(MAX_TOPK + MERGE_EXTRA_SLOTS <= 0xFFFFu);
 
     static __device__ __forceinline__ uint32_t gcd_u32(uint32_t a, uint32_t b) {
         #pragma unroll 1
@@ -177,7 +178,6 @@ public:
         uint32_t surv_min;
         uint32_t surv_max;
         uint32_t global_min;
-        uint32_t any_nan;
         uint32_t skip_bytes;
         uint32_t whole_bucket;
         InputLayout layout;
@@ -1050,6 +1050,8 @@ bool plan_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args,
             return true;
         }
     }
+    sequence.num_splits = 1;
+    sequence.workspace_words = 0;
     sequence.add(topk_kernel<Spec, false>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
     return true;
 }

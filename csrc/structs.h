@@ -92,6 +92,8 @@ public:
 
     void run(TopkSelectArgs args) const {
         if (!size_) throw std::logic_error("empty FP32 TopK kernel sequence");
+        if (workspace_words && !args.ppu_workspace)
+            throw std::logic_error("missing workspace for FP32 TopK kernel sequence");
         args.ppu_split_count = num_splits;
         for (size_t i = 0; i < size_; ++i) {
             const auto& step = steps_[i];

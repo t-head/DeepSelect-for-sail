@@ -119,9 +119,10 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
         return stream_plan(StreamExactMode::arch_stream);
 
     if (use_fixed_radix<Index>(args)) {
-        const bool aligned = fixed_radix_input_aligned(args);
+        if (!fixed_radix_input_aligned(args))
+            return {.backend = Backend::stream_exact, .stream_mode = StreamExactMode::fixed_k512};
         // A single streaming kernel avoids the short-row and tail launches in this band.
-        if (aligned && policy.k512_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
+        if (policy.k512_stream_band.matches(args.vocab_size, args.batch_size, num_multiprocessors))
             return stream_plan(StreamExactMode::arch_stream);
         // Split rows when the next wave would be mostly empty. The
         // per-partition size limit below bounds register use for wide rows.
@@ -129,8 +130,7 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
                                     args.stride_output_index_batch % 4 == 0;
         const bool partial_grid = args.batch_size * 3u < num_multiprocessors ||
             (aligned_output && args.batch_size <= 32u && args.vocab_size > 32768u);
-        if (aligned && args.batch_size > 0 && partial_grid &&
-            args.vocab_size > 16384) {
+        if (args.batch_size > 0 && partial_grid && args.vocab_size > 16384) {
             uint32_t splits;
             if (aligned_output && args.vocab_size > 32768u) {
                 if (args.vocab_size <= 65536u) {
@@ -153,12 +153,12 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
                     .workspace_words = int64_t(args.batch_size) * splits * args.topk * 2,
                     .reg_mode = RegBitplaneMode::split_merge};
         }
-        if (aligned && args.vocab_size > 32768 && args.vocab_size <= 65536 &&
+        if (args.vocab_size > 32768 && args.vocab_size <= 65536 &&
             args.batch_size >= 3u * num_multiprocessors && args.batch_size < 4u * num_multiprocessors &&
             sglang_adaptive_layout<Index>(args, num_multiprocessors))
             return stream_plan(StreamExactMode::sglang_stream);
         const bool adaptive_grid = args.batch_size >= (args.vocab_size <= 16384 ? 8u : 4u) * num_multiprocessors;
-        if (aligned && args.vocab_size > 8192 && adaptive_grid) {
+        if (args.vocab_size > 8192 && adaptive_grid) {
             if (args.vocab_size <= 16384) {
                 if (((args.vocab_size <= 12288 && args.batch_size >= 256u * num_multiprocessors) ||
                      (args.vocab_size <= 13u * 1024u && args.batch_size >= 512u * num_multiprocessors)) &&
@@ -182,12 +182,11 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
                                      args.vocab_size > 1536 && args.vocab_size <= 2048;
         const bool low_occupancy_bounded = args.batch_size < 2u * num_multiprocessors &&
             (narrow_one_wave || (args.vocab_size > 4096 && args.vocab_size <= 16384));
-        if (aligned && (regular_bounded || low_occupancy_bounded || args.vocab_size <= 16384u))
+        if (regular_bounded || low_occupancy_bounded || args.vocab_size <= 16384u)
             return reg_plan(RegBitplaneMode::standard);
         return stream_plan(StreamExactMode::fixed_k512);
     }
     if (use_k2048_midwidth_exact<Index>(args, num_multiprocessors) ||
-        use_k2048_low_wave_exact<Index>(args, num_multiprocessors) ||
         use_k2048_large_prefill_exact<Index>(args, num_multiprocessors))
         return stream_plan(StreamExactMode::sglang_stream);
     const bool index_only = !args.return_value && !args.sorted_value && !args.sorted_index;
@@ -349,9 +348,6 @@ bool plan_public_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args, 
 template<typename Index>
 bool plan_public_short_tile(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 
-void plan_fixed_low_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
-void plan_fixed_high_wave_narrow(KernelSequence& sequence, const TopkSelectArgs& args);
-
 inline void validate_arch_policy(const ArchPolicy& policy) {
     TORCH_CHECK(policy.sched_units && policy.max_threads_per_unit,
                 "DeepSelect PPU: invalid compute unit or thread count");
@@ -372,6 +368,12 @@ struct ExecutionPlan {
 };
 
 template<typename Index>
+inline bool supports_indexer_fallback(const TopkSelectArgs& args) {
+    return sizeof(Index) == 4 && args.end_ptr && !args.return_value &&
+        !args.sorted_value && !args.sorted_index && args.topk <= 2048;
+}
+
+template<typename Index>
 void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectArgs args,
                           const ArchPolicy& policy) {
     const uint32_t num_multiprocessors = policy.sched_units;
@@ -384,7 +386,7 @@ void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectA
             plan_short_identity(sequence, args, num_multiprocessors);
             return;
         case Backend::reg_bitplane:
-            plan_reg_bitplane(sequence, args, plan.reg_mode, num_multiprocessors);
+            plan_reg_bitplane(sequence, args, plan.reg_mode, policy);
             return;
         case Backend::stream_exact:
             switch (plan.stream_mode) {
@@ -392,27 +394,25 @@ void plan_kernel_sequence(KernelSequence& sequence, LaunchPlan plan, TopkSelectA
                     plan_indexer_stream(sequence, args, policy);
                     return;
                 case StreamExactMode::fixed_k512:
-                    plan_fixed_stream_k512(sequence, args, num_multiprocessors);
+                    plan_fixed_stream_k512(sequence, args, policy);
                     return;
                 case StreamExactMode::sglang_stream:
                     if constexpr (sizeof(Index) == 4) {
-                        plan_sglang_stream(sequence, args, num_multiprocessors);
+                        plan_sglang_stream(sequence, args, policy);
                         return;
                     }
                     break;
             }
             break;
         case Backend::coop_wide:
-            plan_coop_wide_auto(sequence, args, num_multiprocessors);
+            plan_coop_wide_auto(sequence, args, policy);
             return;
         case Backend::public_topk:
             if (plan.public_short_tile && plan_public_short_tile<Index>(sequence, args, policy)) return;
             if (plan_public_row_ctas<Index>(sequence, args, policy)) return;
-            if constexpr (sizeof(Index) == 4) {
-                const bool stream_contract = args.end_ptr && !args.return_value &&
-                    !args.sorted_value && !args.sorted_index && args.topk <= 2048;
-                if (stream_contract && try_plan_indexer_stream(sequence, args, policy)) return;
-            }
+            if (supports_indexer_fallback<Index>(args) &&
+                (try_plan_indexer_stream(sequence, args, policy) || plan_indexer_oom(sequence, args, policy)))
+                return;
             TORCH_CHECK(false, "DeepSelect PPU: TopK K=", args.topk,
                 " exceeds the available static shared memory budget of ",
                 policy.max_optin_smem_bytes, " bytes");
@@ -477,8 +477,11 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
         auto sampler_args = args;
         sampler_args.ppu_split_count = 1;
         plan_sampler_kernels<Index>(result.primary, sampler, sampler_args);
-        if (sampler.workspace_words)
-            plan_kernel_sequence<Index>(result.oom.emplace(), single_row, args, policy);
+        if (sampler.workspace_words) {
+            auto& fallback = result.oom.emplace();
+            if (!plan_public_row_ctas<Index>(fallback, sampler_args, policy))
+                plan_sampler_oom(fallback, sampler_args, sizeof(Index));
+        }
         return result;
     }
 
@@ -489,8 +492,15 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
         !args.sorted_index && misaligned_indices;
     const auto launch = unaligned_ragged ? single_row : select_public_plan(args, policy);
     plan_kernel_sequence<Index>(result.primary, launch, args, policy);
-    if (launch.workspace_words)
-        plan_kernel_sequence<Index>(result.oom.emplace(), single_row, args, policy);
+    // A small SMEM budget can turn even a single-row launch into a workspace-backed stream.
+    if (result.primary.workspace_words) {
+        auto& fallback = result.oom.emplace();
+        if (supports_indexer_fallback<Index>(args)) {
+            if (!plan_indexer_oom(fallback, args, policy)) result.oom.reset();
+        } else {
+            plan_kernel_sequence<Index>(fallback, single_row, args, policy);
+        }
+    }
     return result;
 }
 
@@ -519,12 +529,16 @@ void run_topk_select_kernel(TopkSelectArgs args, const at::Tensor& input, const 
     const KernelSequence* sequence = &plan.primary;
     at::Tensor workspace;
     if (sequence->workspace_words) {
-        try {
+        const auto allocate_workspace = [&] {
             workspace = at::empty({sequence->workspace_words}, input.options().dtype(at::kInt));
             args.ppu_workspace = workspace.data_ptr();
+        };
+        try {
+            allocate_workspace();
         } catch (const c10::OutOfMemoryError&) {
             if (!plan.oom) throw;
             sequence = &*plan.oom;
+            if (sequence->workspace_words) allocate_workspace();
         }
     }
     sequence->run(args);

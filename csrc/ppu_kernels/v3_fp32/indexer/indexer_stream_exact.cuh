@@ -26,6 +26,20 @@ struct Shared {
     unsigned warps[WARPS], minimum[WARPS], threshold, above, equal, nan, write, count, eqwrite;
 };
 template <uint32_t THREADS> using StreamingHistogram = StreamingRank<THREADS, 4096>;
+
+template <uint32_t THREADS>
+union SplitWorkUnion {
+    Shared<THREADS> s;
+    StreamingHistogram<THREADS> hist;
+    uint2 pairs[2048];
+};
+
+// Refinement also uses per-warp min/max, two counters and the grouped rank scratch.
+constexpr unsigned RANK_GROUPS = 4096 / 32;
+template <uint32_t THREADS>
+constexpr size_t refine_smem = sizeof(SplitWorkUnion<THREADS>) +
+    sizeof(unsigned) * (2 * (THREADS / 32) + 2 + RANK_GROUPS + 3);
+
 template <uint32_t THREADS, typename Index>
 __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row = blockIdx.x);
 
@@ -74,7 +88,7 @@ __device__ uint2 reserve_vector(unsigned* greater, unsigned* equal, unsigned gm,
     return {__shfl_sync(0xffffffffu, gb, 0) + gp, __shfl_sync(0xffffffffu, eb, 0) + ep};
 }
 
-__device__ __forceinline__ uint4 reserve_sample(unsigned* count, unsigned mask) {
+__device__ __forceinline__ uint4 reserve_sample(unsigned* count, unsigned mask, unsigned* warp_end = nullptr) {
     unsigned lane = threadIdx.x & 31, lower = (1u << lane) - 1;
     unsigned b0 = __ballot_sync(0xffffffffu, mask & 1), b1 = __ballot_sync(0xffffffffu, mask & 2);
     unsigned b2 = __ballot_sync(0xffffffffu, mask & 4), b3 = __ballot_sync(0xffffffffu, mask & 8);
@@ -82,6 +96,8 @@ __device__ __forceinline__ uint4 reserve_sample(unsigned* count, unsigned mask) 
     unsigned base = 0, total = n0+n1+n2+n3;
     if (lane == 0 && total) base = atomicAdd(count,total);
     base = __shfl_sync(0xffffffffu,base,0);
+    // The exclusive reservation end is uniform even when only some lanes write.
+    if (warp_end) *warp_end = base + total;
     return {base+__popc(b0&lower),base+n0+__popc(b1&lower),
             base+n0+n1+__popc(b2&lower),base+n0+n1+n2+__popc(b3&lower)};
 }
@@ -511,7 +527,7 @@ template <uint32_t THREADS, bool SINGLE_WARP = false>
 __device__ void select_stream_rank_grouped(StreamingHistogram<THREADS>& histogram, unsigned k) {
     constexpr unsigned WARPS = THREADS / 32;
     constexpr unsigned group_size = 32;
-    constexpr unsigned groups = 4096 / group_size;
+    constexpr unsigned groups = RANK_GROUPS;
     __shared__ unsigned totals[groups];
     const unsigned t = threadIdx.x, lane = t & 31u;
     for (unsigned group = t / group_size; group < groups; group += WARPS) {
@@ -590,7 +606,8 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         const unsigned ghi = __reduce_max_sync(0xffffffffu, lane < WARPS ? sm_max[lane] : 0u);
         const unsigned gcnt = __reduce_add_sync(0xffffffffu, lane < WARPS ? h.warps[lane] : 0u);
         if (gcnt >= 32u && ghi > glo) {
-            const unsigned s_span = ghi - glo, s_sh = s_span > 1u ? unsigned(max(0, 20 - __clz(s_span - 1u))) : 0u;
+            // Both extrema are samples, so the largest offset is ghi - glo inclusive.
+            const unsigned s_span = ghi - glo, s_sh = unsigned(max(0, 20 - __clz(s_span)));
             for (unsigned b = t; b < 4096u; b += THREADS) h.hist[b] = 0u;
             if (t == 0) sm_count = 0u;
             __syncthreads();
@@ -674,7 +691,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         const unsigned full = len / (THREADS * 4u) * (THREADS * 4u);
         for (unsigned base = 0; base < len; base += THREADS * 4u) {
             if (emit_ties && !whole && (higher == 0u || bounds.y >= previous_hi)) {
-                const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? *static_cast<const volatile unsigned*>(&sm_count) : 0u, 0);
+                const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&sm_count, 0u) : 0u, 0);
                 if (cur >= remaining) break;
             }
             const unsigned start = base + t * 4u;
@@ -725,16 +742,17 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
                             if (((em >> j) & 1u) && higher + slots[j] < a.topk) out[higher + slots[j]] = Index(start + j) + offset;
                     }
                 } else if (!ties_full) {
-                    const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? *static_cast<const volatile unsigned*>(&sm_count) : 0u, 0);
+                    const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&sm_count, 0u) : 0u, 0);
                     if (cur >= remaining) { ties_full = true; }
                     else if (__any_sync(0xffffffffu, em)) {
-                        const uint4 pos = reserve_sample(&sm_count, em);
+                        unsigned warp_end;
+                        const uint4 pos = reserve_sample(&sm_count, em, &warp_end);
+                        ties_full = warp_end >= remaining;
                         const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
                     #pragma unroll
                         for (unsigned j = 0; j < 4u; ++j)
                             if ((em >> j) & 1u) {
                                 if (slots[j] < remaining) out[higher + slots[j]] = Index(start + j) + offset;
-                                if (slots[j] + 1u >= remaining) ties_full = true;
                             }
                     }
                 }
@@ -747,10 +765,11 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
             if (lane == 0) { sm_max[warp] = wmax; sm_min[warp] = wcol; }
             __syncthreads();
             if (warp == 0) {
-                const bool ok = lane < WARPS && sm_min[lane] != 0xffffffffu;
+                const unsigned col = lane < WARPS ? sm_min[lane] : 0xffffffffu;
+                const bool ok = col != 0xffffffffu;
                 const unsigned gmax = __reduce_max_sync(0xffffffffu, ok ? sm_max[lane] : 0u);
                 const unsigned gmask = __ballot_sync(0xffffffffu, ok && sm_max[lane] == gmax);
-                const unsigned gcol = gmask ? __shfl_sync(0xffffffffu, sm_min[lane], unsigned(__ffs(gmask) - 1)) : 0u;
+                const unsigned gcol = gmask ? __shfl_sync(0xffffffffu, col, unsigned(__ffs(gmask) - 1)) : 0u;
                 if (lane == 0 && higher < a.topk) out[higher] = Index(gcol) + offset;
             }
             return;
@@ -871,7 +890,7 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
             const bool whole = remaining == population;
             for (unsigned base = 0; base < len; base += THREADS * 4u) {
                 if (!whole && higher == 0u) {
-                    const unsigned cur = __shfl_sync(0xffffffffu, (t & 31u) == 0 ? *static_cast<const volatile unsigned*>(&s.count) : 0u, 0);
+                    const unsigned cur = __shfl_sync(0xffffffffu, (t & 31u) == 0 ? atomicAdd(&s.count, 0u) : 0u, 0);
                     if (cur >= remaining) break;
                 }
                 const unsigned start = base + t * 4u;
@@ -917,6 +936,7 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
                 return;
             }
         }
+        if (t == 0) kerutils::trap();
         return;
     }
     // The zero, zero-adjacent, and saturated bins need integer endpoints.
@@ -1104,7 +1124,7 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
     const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
     __shared__ unsigned count, greater, equal, warps[WARPS], min_warps[WARPS], threshold, above, tied;
     for (unsigned b = t; b < 4096u; b += THREADS) histogram[b] = 0u;
-    if (t == 0) count = 0u;
+    if (t == 0) count = threshold = above = tied = 0u;
     __syncthreads();
     const unsigned stride4 = max(1u, length >> 11), max_pos4 = (length - 4u) & ~3u;
     uint4 sample_vecs[VEC_ITERS];
@@ -1315,7 +1335,7 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2) void stream_exact_overflow_refine(
     bool any_ovf = false;
     for (unsigned r = t; r < a.batch_size; r += THREADS) any_ovf |= (flags[r] != 0u);
     if (!__syncthreads_or(any_ovf)) return;
-    __shared__ union { detail::Shared<THREADS> s; detail::StreamingHistogram<THREADS> h; uint2 pairs[2048]; } work;
+    __shared__ detail::SplitWorkUnion<THREADS> work;
     __shared__ unsigned sm_write, sm_count, sm_min[THREADS / 32], sm_max[THREADS / 32];
     unsigned ovf_idx = 0u;
     for (unsigned r0 = 0u; r0 < a.batch_size; r0 += 32u) {
@@ -1332,7 +1352,7 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2) void stream_exact_overflow_refine(
                 const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
                 auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
                 const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-                detail::finish_overflow_12bit<THREADS, Index>(a, work.s, work.h, work.pairs, sm_write, sm_count, sm_min, sm_max, scores, out, len, offset, bounds, population, remaining, row);
+                detail::finish_overflow_12bit<THREADS, Index>(a, work.s, work.hist, work.pairs, sm_write, sm_count, sm_min, sm_max, scores, out, len, offset, bounds, population, remaining, row);
                 __syncthreads();
             }
             ++ovf_idx;

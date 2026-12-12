@@ -3,14 +3,16 @@
 #include "indexer_stream_exact.cuh"
 
 namespace indexer {
-namespace detail {
 
-template <uint32_t THREADS>
-union SplitWorkUnion {
-    Shared<THREADS> s;
-    StreamingHistogram<THREADS> hist;
-    uint2 pairs[2048];
-};
+__host__ __device__ inline bool use_balanced_collect(const TopkSelectArgs& a) {
+    return a.batch_size >= 64u && a.batch_size <= 512u;
+}
+
+__host__ __device__ inline bool use_bimodal_short_rows(const TopkSelectArgs& a) {
+    return use_balanced_collect(a) && a.vocab_size <= 262144u;
+}
+
+namespace detail {
 
 template <bool IN_PLACE>
 __device__ __forceinline__ unsigned* coop_fail_flags(TopkSelectArgs a) {
@@ -262,8 +264,7 @@ __device__ __forceinline__ void sample_pivot(TopkSelectArgs a) {
         return;
     }
     if constexpr (THREADS == 512u) {
-        const bool bimodal_large = a.batch_size >= 64u && a.batch_size <= 512u;
-        if (bimodal_large && unsigned(end) <= SGLANG_SAMPLE_CAPACITY) {
+        if (use_bimodal_short_rows(a) && unsigned(end) <= SGLANG_SAMPLE_CAPACITY) {
             auto* meta = sample_meta(a, row);
             if (t == 0u) {
                 meta[0] = meta[1] = meta[2] = meta[3] = meta[4] = meta[5] = meta[6] = meta[7] = 0u;
@@ -536,7 +537,8 @@ __device__ __forceinline__ void sample_collect_body(TopkSelectArgs a, unsigned r
     if (end < 0 || unsigned(end) > a.vocab_size || unsigned(end) <= a.topk ||
         part * THREADS * 4u >= unsigned(end)) return;
     if constexpr (!LOCAL) {
-        if (meta[2] || meta[3] == 0x53485254u) return;
+        // Only the pivot marker is stable here. Other CTAs may still report NaNs in meta[2].
+        if (meta[3] == 0x53485254u) return;
         if (t == 0) stage.cnt = 0u;
         __syncthreads();
     }
@@ -559,8 +561,7 @@ __device__ __forceinline__ void sample_collect_balanced_body(TopkSelectArgs a) {
     __shared__ CollectStageBuf<true> stage;
 
     const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const unsigned min_active = (a.batch_size >= 64u && a.batch_size <= 512u && a.vocab_size <= 262144u)
-                                    ? SGLANG_SAMPLE_CAPACITY : a.topk;
+    const unsigned min_active = use_bimodal_short_rows(a) ? SGLANG_SAMPLE_CAPACITY : a.topk;
     unsigned my_len = 0u;
     if (t < a.batch_size) {
         const int end = a.end_ptr ? a.end_ptr[t] : int(a.vocab_size);
@@ -799,8 +800,7 @@ __device__ __forceinline__ void sample_finish_certified_body(TopkSelectArgs a) {
     __shared__ unsigned sm_wcnt[WARPS];
     __shared__ unsigned sm_nactive;
     const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const unsigned min_active = (a.batch_size >= 64u && a.batch_size <= 512u && a.vocab_size <= 262144u)
-                                    ? SGLANG_SAMPLE_CAPACITY : a.topk;
+    const unsigned min_active = use_bimodal_short_rows(a) ? SGLANG_SAMPLE_CAPACITY : a.topk;
     for (unsigned base = 0u; base < a.batch_size; base += THREADS) {
         const unsigned chunk = min(a.batch_size - base, THREADS);
         bool active = false;
@@ -859,10 +859,9 @@ __device__ __forceinline__ void sample_finish_certified_body(TopkSelectArgs a) {
                             for (unsigned j = 0; j < vectors + 4u; ++j)
                                 v[j] = uint4{0u, j == vectors ? ~0u : 0u, 0u, j == vectors + 2u ? ~0u : 0u};
                         }
-                        meta[3] = 1u;
                         unsigned* flags = coop_fail_flags<false>(a);
                         flags[row] = 1u;
-                        flags[a.batch_size] = 1u;
+                        atomicExch(&flags[a.batch_size], 1u);
                     }
                 }
             }
@@ -1137,11 +1136,13 @@ __device__ void recover_split_tail_emit_m2(TopkSelectArgs a, SplitWorkUnion<THRE
                 const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&ctrl[9], 0u) : 0u, 0);
                 if (cur >= remaining) { ties_full = true; }
                 else if (__any_sync(0xffffffffu, em)) {
-                    const uint4 pos = reserve_sample(&ctrl[9], em); const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                    unsigned warp_end;
+                    const uint4 pos = reserve_sample(&ctrl[9], em, &warp_end);
+                    ties_full = warp_end >= remaining;
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
                 #pragma unroll
                     for (unsigned j = 0; j < 4u; ++j) if ((em >> j) & 1u) {
                         if (slots[j] < remaining) out[higher + slots[j]] = Index(start + j) + offset;
-                        if (slots[j] + 1u >= remaining) ties_full = true;
                     }
                 }
             }

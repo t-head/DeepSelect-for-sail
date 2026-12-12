@@ -21,9 +21,9 @@ enum class StreamExactMode {
     sglang_stream,
 };
 
-void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, RegBitplaneMode mode, uint32_t exec_units);
+void plan_reg_bitplane(KernelSequence& sequence, const TopkSelectArgs& args, RegBitplaneMode mode, const ArchPolicy& policy);
 void plan_register_split(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t exec_units);
-void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
+void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 void plan_short_identity(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t exec_units);
 bool plan_indexer_oom(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 bool try_plan_indexer_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
@@ -90,11 +90,6 @@ inline bool use_k2048_midwidth_exact(const TopkSelectArgs& args, uint32_t num_cu
 }
 
 template<typename Index>
-inline bool use_k2048_low_wave_exact(const TopkSelectArgs&, uint32_t) {
-    return false;
-}
-
-template<typename Index>
 inline bool use_k2048_large_prefill_exact(const TopkSelectArgs& args, uint32_t num_cus) {
     return sizeof(Index) == 4 && args.topk == 2048 && args.batch_size >= 64u * num_cus &&
            args.vocab_size > 2u * SGLANG_SAMPLE_CAPACITY && sglang_adaptive_layout<Index>(args, num_cus);
@@ -103,8 +98,8 @@ inline bool use_k2048_large_prefill_exact(const TopkSelectArgs& args, uint32_t n
 void plan_fixed_prefill_short_rows(KernelSequence& sequence, const TopkSelectArgs& args);
 void plan_bounded_short_16k(KernelSequence& sequence, const TopkSelectArgs& args);
 
-void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
-void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t num_cus);
+void plan_sglang_stream(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
+void plan_fixed_stream_k512(KernelSequence& sequence, const TopkSelectArgs& args, const ArchPolicy& policy);
 
 constexpr uint32_t K512_SHORT_ROWS_PER_CTA = 8;
 void plan_register_bitplane(KernelSequence& sequence, const TopkSelectArgs& args);
