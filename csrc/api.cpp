@@ -9,6 +9,7 @@
 
 #include "kerutils/supplemental/torch_tensors.h"
 #include "ppu_kernels/v3/topk_select.h"
+#include "ppu_kernels/v3_fp16/topk_fp16.h"
 #include "ppu_kernels/v3_fp32/topk_select.h"
 #include "structs.h"
 
@@ -380,6 +381,95 @@ static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pa
     topk_select_bf16_normal::run_paged_topk(args, pages.data_ptr<int32_t>(), pages.stride(0), __builtin_ctz(page_size));
 }
 
+torch::Tensor topk_fp16(
+    torch::Tensor &score,
+    int64_t topk,
+    c10::optional<torch::Tensor> &valid,
+    c10::optional<torch::Tensor> &output,
+    c10::optional<torch::Tensor> &output_length,
+    int64_t force_begin,
+    int64_t force_end,
+    int64_t valid_capacity
+) {
+    TORCH_CHECK(score.is_cuda(), "score must be on a CUDA/PPU device");
+    TORCH_CHECK(score.scalar_type() == at::kHalf, "score must be torch.float16");
+    TORCH_CHECK(score.dim() == 2 && score.is_contiguous(), "score must be contiguous 2D [rows, blocks]");
+    const int64_t rows = score.size(0);
+    const int64_t blocks = score.size(1);
+    TORCH_CHECK(rows >= 0 && rows <= INT32_MAX, "rows must be in [0, INT32_MAX]");
+    TORCH_CHECK(blocks > 0 && blocks <= 65536, "blocks must be in [1, 65536]");
+    TORCH_CHECK(topk >= 1 && topk <= static_cast<int64_t>(topk_select_fp16::kMaxTopkFp16),
+                "topk must be in [1, 128]");
+    TORCH_CHECK(force_begin >= 0 && force_end >= 0 &&
+                force_begin <= topk && force_end <= topk - force_begin,
+                "forced block counts must fit within topk");
+    TORCH_CHECK(valid_capacity >= 0 && valid_capacity <= blocks,
+                "valid_capacity must be in [0, blocks]");
+    if (output) {
+        TORCH_CHECK(output->device() == score.device() && output->scalar_type() == at::kInt && output->is_contiguous(),
+                    "output must be contiguous int32 on score device");
+        const bool out_2d = (output->dim() == 2 && output->size(0) == rows && output->size(1) == topk);
+        const bool out_3d = (output->dim() == 3 && output->size(0) == 1 && output->size(1) == rows && output->size(2) == topk);
+        TORCH_CHECK(out_2d || out_3d, "output must have shape [rows, topk] or [1, rows, topk]");
+    }
+    if (valid) {
+        TORCH_CHECK(valid->device() == score.device() && valid->scalar_type() == at::kInt &&
+                    valid->dim() == 1 && valid->size(0) == rows && valid->is_contiguous(),
+                    "valid must be contiguous int32 [rows] on score device");
+    }
+    if (output_length) {
+        TORCH_CHECK(output_length->device() == score.device() && output_length->scalar_type() == at::kInt &&
+                    output_length->is_contiguous(),
+                    "output_length must be contiguous int32 on score device");
+        const bool len_1d = (output_length->dim() == 1 && output_length->size(0) == rows);
+        const bool len_2d = (output_length->dim() == 2 && output_length->size(0) == 1 && output_length->size(1) == rows);
+        TORCH_CHECK(len_1d || len_2d, "output_length must have shape [rows] or [1, rows]");
+    }
+
+    auto contiguous_overlaps = [](const torch::Tensor& a, const torch::Tensor& b) -> bool {
+        if (a.numel() == 0 || b.numel() == 0) return false;
+        const auto a_begin = reinterpret_cast<uintptr_t>(a.data_ptr());
+        const auto a_end = a_begin + static_cast<uintptr_t>(a.numel()) * a.element_size();
+        const auto b_begin = reinterpret_cast<uintptr_t>(b.data_ptr());
+        const auto b_end = b_begin + static_cast<uintptr_t>(b.numel()) * b.element_size();
+        return a_begin < b_end && b_begin < a_end;
+    };
+    if (rows > 0) {
+        if (output) {
+            TORCH_CHECK(!contiguous_overlaps(*output, score), "output must not overlap score");
+            TORCH_CHECK(!valid || !contiguous_overlaps(*output, *valid), "output must not overlap valid");
+        }
+        if (output_length) {
+            TORCH_CHECK(!contiguous_overlaps(*output_length, score), "output_length must not overlap score");
+            TORCH_CHECK(!output || !contiguous_overlaps(*output_length, *output), "output_length must not overlap output");
+            TORCH_CHECK(!valid || !contiguous_overlaps(*output_length, *valid), "output_length must not overlap valid");
+        }
+    }
+
+    c10::cuda::CUDAGuard guard(score.device());
+    if (rows == 0) {
+        return output ? *output : torch::empty({1, 0, topk}, score.options().dtype(at::kInt));
+    }
+
+    validated_ppu(score.get_device());
+    torch::Tensor out = output ? *output : torch::empty({1, rows, topk}, score.options().dtype(at::kInt));
+    topk_select_fp16::TopkFp16Args args{};
+    args.score = score.data_ptr();
+    args.output = out.data_ptr<int32_t>();
+    args.valid = valid ? valid->data_ptr<int32_t>() : nullptr;
+    args.output_length = output_length ? output_length->data_ptr<int32_t>() : nullptr;
+    args.rows = static_cast<uint32_t>(rows);
+    args.blocks = static_cast<uint32_t>(blocks);
+    args.topk = static_cast<uint32_t>(topk);
+    args.force_begin = static_cast<uint32_t>(force_begin);
+    args.force_end = static_cast<uint32_t>(force_end);
+    args.valid_capacity = static_cast<uint32_t>(valid_capacity);
+    args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(score.get_device()).stream());
+    const auto status = topk_select_fp16::run_topk_fp16(args);
+    TORCH_CHECK(status == hggcSuccess, "topk_fp16 launch failed: ", hggcGetErrorString(status));
+    return out;
+}
+
 std::pair<uint32_t, uint32_t> get_alignment_requirement() {
     return {INPUT_STRIDE_ALIGNMENT_REQUIREMENT, OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT};
 }
@@ -387,5 +477,6 @@ std::pair<uint32_t, uint32_t> get_alignment_requirement() {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("topk", &topk);
     m.def("topk_page_transform", &topk_page_transform);
+    m.def("topk_fp16", &topk_fp16);
     m.def("get_alignment_requirement", &get_alignment_requirement);
 }
