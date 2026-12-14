@@ -966,7 +966,7 @@ __device__ __forceinline__ uint32_t rank_sample_key(uint32_t key, uint32_t* exch
     return key;
 }
 
-template<bool MIDPOINT_VEC>
+template<bool MIDPOINT_VEC, uint32_t M890Rank = 0>
 __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
     __shared__ uint32_t exchange[THREADS];
     const auto* input = static_cast<const uint32_t*>(args.input) +
@@ -1009,6 +1009,9 @@ __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
         rank = (factor * sample_hits - 1) / (2 * args.vocab_size);
     }
     if (args.topk <= 512) rank += (rank + 7) / 8;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    if constexpr (M890Rank != 0) rank = M890Rank;
+#endif
     if (threadIdx.x == rank) *state = {key, 0, 0, 0};
 }
 
@@ -1272,7 +1275,23 @@ static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs&
         constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
         constexpr int tile = scan_threads * vectors * 4;
         constexpr uint32_t rows_per_retry = LARGE ? 16 : 1;
-        sequence.add(pivot::estimate_pivot<LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        // Give the exact collector extra candidates on these M890 sampler shapes.
+        // The independent midpoint sampler still handles large batches.
+        if constexpr (!LARGE) {
+            if (out_index_bytes == 4 && !args.sorted_index &&
+                args.topk == 1024 && args.vocab_size == 129280) {
+                if (args.batch_size == 64)
+                    sequence.add(pivot::estimate_pivot<false, 54>, args.batch_size, pivot::THREADS, 0, args);
+                else if (args.batch_size == 256 && !args.sorted_value)
+                    sequence.add(pivot::estimate_pivot<false, 52>, args.batch_size, pivot::THREADS, 0, args);
+                else
+                    sequence.add(pivot::estimate_pivot<false>, args.batch_size, pivot::THREADS, 0, args);
+            } else {
+                sequence.add(pivot::estimate_pivot<false>, args.batch_size, pivot::THREADS, 0, args);
+            }
+        } else {
+            sequence.add(pivot::estimate_pivot<true>, args.batch_size, pivot::THREADS, 0, args);
+        }
         dim3 tiles((args.vocab_size + tile - 1) / tile, args.batch_size);
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates, args.batch_size, pivot::FINISH_THREADS, 0,
