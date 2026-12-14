@@ -81,13 +81,26 @@ static void dispatch_topk(const TopkSelectArgs &args, bool single_wave) {
     }
 }
 
+static bool wants_workspace(const TopkSelectArgs& args, bool paged, at::ScalarType index_type) {
+    if (paged)
+        return args.batch_size <= args.bf16.paged_coop_row_limit && args.vocab_size >= 524288 &&
+               topk_select_bf16_normal::can_use_paged_k512(args);
+    const bool ragged_k1024 = args.topk > 512 && index_type == at::kInt &&
+                              !args.sorted_index && !args.return_value && args.end_ptr;
+    const auto rows = ragged_k1024 ? topk_arch::Bf16ArchPolicy::k1024_coop_row_limit(args.num_sms)
+                                   : PPU_TOPK_MAX_SPLIT_BATCH;
+    return args.batch_size <= rows && args.vocab_size > 131072 && args.topk <= 1024;
+}
+
 static torch::Tensor allocate_cooperative_workspace(const torch::Tensor &input, TopkSelectArgs &args) {
-    int supported = 0;
-    const auto status = hggcDeviceGetAttribute(&supported, hggcDevAttrCooperativeLaunch, input.get_device());
-    TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
-    if (!supported) return {};
-    auto workspace = torch::empty({args.batch_size, PPU_TOPK_SPLIT_COUNT, PPU_TOPK_SPLIT_WORKSPACE_SLOTS},
-                                  input.options().dtype(at::kInt));
+    torch::Tensor workspace;
+    try {
+        workspace = torch::empty({args.batch_size, PPU_TOPK_SPLIT_COUNT, PPU_TOPK_SPLIT_WORKSPACE_SLOTS},
+                                 input.options().dtype(at::kInt));
+    } catch (const c10::OutOfMemoryError&) {
+        args.ppu_workspace = nullptr;
+        return {};
+    }
     args.ppu_workspace = workspace.data_ptr();
     return workspace;
 }
@@ -302,7 +315,7 @@ void topk(
     }
 
     torch::Tensor cooperative_workspace;
-    if (batch_size <= PPU_TOPK_MAX_SPLIT_BATCH && vocab_size > 131072 && topk <= 1024)
+    if (device_state.properties.cooperativeLaunch && wants_workspace(args, false, output_index_t))
         cooperative_workspace = allocate_cooperative_workspace(input, args);
 
     const bool single_wave = topk_arch::Bf16ArchPolicy::single_wave(args.batch_size, args.num_sms);
@@ -376,7 +389,7 @@ static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pa
     args.idx_oob_fill_value = fill; args.sorted_index = sorted_index; args.abort_when_nan_found = abort_nan;
     args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(input.get_device()).stream());
     torch::Tensor cooperative_workspace;
-    if (rows <= PPU_TOPK_MAX_SPLIT_BATCH && width >= 524288 && topk_select_bf16_normal::can_use_paged_k512(args))
+    if (device_state.properties.cooperativeLaunch && wants_workspace(args, true, at::kInt))
         cooperative_workspace = allocate_cooperative_workspace(input, args);
     topk_select_bf16_normal::run_paged_topk(args, pages.data_ptr<int32_t>(), pages.stride(0), __builtin_ctz(page_size));
 }

@@ -73,8 +73,13 @@ inline constexpr ArchPolicy make_arch_policy(PpuTarget target, uint32_t units, u
                                              uint32_t max_threads_per_unit) {
     switch (target) {
         case PpuTarget::Ppu10: {
+            if (units > UINT8_MAX) throw std::invalid_argument("PPU scheduling unit count exceeds BF16 policy range");
             ArchPolicy policy{target, units, optin_smem, max_threads_per_unit, 32768,
                               /*use_tuned_indexer=*/true, /*use_tuned_sampler=*/false, /*use_tuned_public=*/false};
+            policy.bf16.paged_coop_row_limit = static_cast<uint8_t>(units);
+            policy.bf16.paged_persistent_waves = 4;
+            policy.bf16.small_k_mid_persistent_waves = 2;
+            policy.bf16.use_k1024_compact_candidates = true;
             policy.k512_stream_band = {8192, 8448, 8, 0};
             policy.k2048_stream_band = {12288, 16384, 7, 8};
             return policy;

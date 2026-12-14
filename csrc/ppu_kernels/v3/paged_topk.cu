@@ -40,7 +40,7 @@ void launch_short(const TopkSelectArgs &args, const int32_t *pages, uint64_t str
 
 template<uint32_t Capacity>
 void launch_short_adaptive(const TopkSelectArgs &args, const int32_t *pages, uint64_t stride, uint32_t bits) {
-    if (args.batch_size <= 40)
+    if (args.batch_size <= topk_arch::Bf16ArchPolicy::paged_short_wide_cta_limit(args.num_sms))
         launch_short<Capacity, Capacity == 2048 ? 256 : 512>(args, pages, stride, bits);
     else
         launch_short<Capacity, Capacity <= 4096 ? 128 : 256>(args, pages, stride, bits);
@@ -134,7 +134,7 @@ __device__ __forceinline__ uint32_t candidate_mask(uint4 values, uint32_t lower_
 }
 
 template<uint32_t Threads>
-__global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
+__global__ PPU_LAUNCH_BOUNDS(Threads, 8, 16) void paged_compact_topk_kernel(
         __grid_constant__ const TopkSelectArgs args, const int32_t *pages, uint64_t stride, uint32_t bits) {
     using Short = FittedRagged<PagedConfig, Threads, 8192, true>;
     using Sampler = TopkSelectKernelBF16SampledLong<PagedConfig, Threads, 1024>;
@@ -271,7 +271,7 @@ void launch_compact(const TopkSelectArgs &args, const int32_t *pages, uint64_t s
 
 using PagedPacked = PackedPersistent<PagedConfig>;
 
-__launch_bounds__(PagedPacked::NUM_THREADS, 16)
+PPU_LAUNCH_BOUNDS(PagedPacked::NUM_THREADS, 4, 16)
 __global__ void paged_persistent_topk_kernel(__grid_constant__ const TopkSelectArgs args,
                                             const int32_t *pages, uint64_t stride, uint32_t bits) {
     select_persistent_rows<PagedPacked>(args, [=](uint32_t row) {

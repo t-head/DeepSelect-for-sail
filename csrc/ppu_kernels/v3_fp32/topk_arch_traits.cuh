@@ -38,9 +38,6 @@ struct RowLengthWindow {
     }
 };
 
-
-#define PPU_FP32_LAUNCH_BOUNDS(threads, blocks) PPU_LAUNCH_BOUNDS(threads, 0, blocks)
-
 struct BoundedRegisterSpec {
     uint32_t capacity = 8192;
     uint32_t threads = 256;

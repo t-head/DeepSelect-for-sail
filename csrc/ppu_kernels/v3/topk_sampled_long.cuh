@@ -2,6 +2,7 @@
 
 #include <cooperative_groups.h>
 
+#include "ppu_kernels/arch_traits.cuh"
 #include "topk_short.cuh"
 
 namespace topk_select_bf16_normal {
@@ -27,6 +28,8 @@ public:
     static constexpr uint32_t SAMPLE_SIZE = SAMPLE;
     static constexpr uint32_t SAMPLE_TILES = SAMPLE_SIZE / 256;
     static constexpr bool ENABLE_TIE_COMPLETION = COMPLETE_TIES;
+    static constexpr uint32_t PPU10_PERSISTENT_BLOCKS =
+        THREADS == 128 || (RESIDENT_BLOCKS == 8 && !TUNE_RAGGED) ? 4 : 2;
     static constexpr uint32_t TARGET_OCCUPANCY = RESIDENT_BLOCKS ? RESIDENT_BLOCKS : (THREADS >= 512 ? 1 : 4);
     static constexpr uint32_t CANDIDATE_CAPACITY = CANDIDATE_LIMIT ? CANDIDATE_LIMIT
         : (MAX_TOPK == 2048 ? 6144 : PPU_TOPK_CANDIDATE_CAPACITY);
@@ -1233,7 +1236,7 @@ __device__ __forceinline__ void select_persistent_rows(const TopkSelectArgs &arg
 }
 
 template<typename Kernel>
-__launch_bounds__(Kernel::NUM_THREADS, Kernel::TARGET_OCCUPANCY)
+PPU_LAUNCH_BOUNDS(Kernel::NUM_THREADS, Kernel::PPU10_PERSISTENT_BLOCKS, Kernel::TARGET_OCCUPANCY)
 __global__ void topk_persistent_kernel(__grid_constant__ const TopkSelectArgs args) {
     select_persistent_rows<Kernel>(args, [](uint32_t) { return nullptr; });
 }
@@ -1404,7 +1407,7 @@ void run_topk_packed_persistent(const TopkSelectArgs &args) {
 }
 
 template<typename Config, typename Sampled, typename Short>
-__launch_bounds__(Sampled::NUM_THREADS, Config::max_topk == 512 ? 6 : 4)
+PPU_LAUNCH_BOUNDS(Sampled::NUM_THREADS, Config::max_topk == 512 ? 4 : 2, Config::max_topk == 512 ? 6 : 4)
 __global__ void topk_mid_persistent_kernel(__grid_constant__ const TopkSelectArgs args) {
     const uint32_t dense_end = args.vocab_size - args.vocab_size / 4;
     if (__ldg(args.end_ptr) >= dense_end &&
@@ -1489,7 +1492,13 @@ void run_topk_cooperative_select_impl(const TopkSelectArgs &input_args) {
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, Kernel::NUM_THREADS, smem_size));
     TopkSelectArgs args = input_args;
     args.ppu_split_count = min(PPU_TOPK_SPLIT_COUNT, (uint32_t)(num_sm * active) / args.batch_size);
-    KU_ASSERT(args.ppu_split_count > 0, "Cooperative TopK needs at least one resident CTA per row");
+    if (args.ppu_split_count < 2) {
+        args.ppu_workspace = nullptr;
+        args.ppu_split_count = 1;
+        if (args.batch_size <= 16 && args.vocab_size >= 65536)
+            return run_topk_single_select_impl<Config, 1024, 4096, 4>(args);
+        return run_topk_single_select_impl<Config, 256, 2048>(args);
+    }
     void *params[] = {&args};
     KU_PPU_CHECK(hggcLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel),
         dim3(args.batch_size, args.ppu_split_count), dim3(Kernel::NUM_THREADS), params, smem_size, args.stream));
