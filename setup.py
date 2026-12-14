@@ -56,7 +56,9 @@ def build_options():
         libraries=["hggc", runtime, "c10_cuda"],
         extra_compile_args={"cxx": host_flags + ["-DNDEBUG"]},
     )
-    objects = [(src, ".o", device_flags) for src in bf16] + fp32
+    objects = [(src, ".o", device_flags) for src in bf16] + [
+        ("csrc/ppu_kernels/v3_fp16/topk_fp16.cu", ".o", device_flags),
+    ] + fp32
     arch_flags = ["-arch=ppu_10", "-arch=ppu_15"]
     build_ext = run_path(str(ROOT / "tools/build_ext.py"))["device_build_ext"](
         BuildExtension, compiler, arch_flags, includes, objects)
