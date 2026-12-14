@@ -1,6 +1,5 @@
 #pragma once
 
-#include "topk_arch_policy.h"
 #include "topk_arch_traits.cuh"
 #include "topk_select_common.cuh"
 

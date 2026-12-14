@@ -1370,9 +1370,8 @@ void launch_topk_persistent(const TopkSelectArgs &args, uint32_t waves = 1) {
     auto kernel = topk_persistent_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SplitSharedMemoryPlan);
     KU_PPU_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    int device = 0, sm_count = 0, active = 0;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&sm_count, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t sm_count = args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, Kernel::NUM_THREADS, smem_size));
     uint32_t blocks = min(args.batch_size, (uint32_t)(sm_count * active) * waves);
     ku::launch_kernel(ku::KernelLaunchConfig {dim3(blocks), dim3(Kernel::NUM_THREADS), smem_size, args.stream}, kernel, args);
@@ -1454,9 +1453,8 @@ void run_topk_mid_persistent(const TopkSelectArgs &args) {
     static_assert(!small_k || sizeof(typename RaggedTiny<Config, threads>::SharedMemoryPlan) <= smem_size);
     auto kernel = topk_mid_persistent_kernel<Config, Sampled, Short>;
     KU_PPU_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    int device = 0, units = 0, active = 0;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t units = args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, threads, smem_size));
     if (active == 0) {
         if constexpr (small_k)
@@ -1465,7 +1463,8 @@ void run_topk_mid_persistent(const TopkSelectArgs &args) {
             run_topk_narrow_short<Config>(args);
         return;
     }
-    uint32_t blocks = min(args.batch_size, uint32_t(units * active));
+    uint32_t blocks = min(args.batch_size, uint32_t(units * active) *
+                          (small_k ? args.bf16.small_k_mid_persistent_waves : 1u));
     ku::launch_kernel(ku::KernelLaunchConfig {dim3(blocks), dim3(threads), smem_size, args.stream},
         kernel, args);
 }
@@ -1485,9 +1484,8 @@ void run_topk_cooperative_select_impl(const TopkSelectArgs &input_args) {
     auto kernel = topk_cooperative_kernel<Kernel>;
     constexpr size_t smem_size = sizeof(typename Kernel::SplitSharedMemoryPlan);
     KU_PPU_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    int device = 0, num_sm = 0, active = 0;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&num_sm, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t num_sm = input_args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, Kernel::NUM_THREADS, smem_size));
     TopkSelectArgs args = input_args;
     args.ppu_split_count = min(PPU_TOPK_SPLIT_COUNT, (uint32_t)(num_sm * active) / args.batch_size);

@@ -1,7 +1,6 @@
 #pragma once
 
 #include "structs.h"
-#include "../topk_arch_policy.h"
 
 namespace topk_select_fp32 {
 

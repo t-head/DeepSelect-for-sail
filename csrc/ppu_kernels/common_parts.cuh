@@ -8,6 +8,7 @@
 #include <kerutils/kerutils.cuh>
 
 #include "structs.h"
+#include "ppu_kernels/arch_traits.cuh"
 #include "utils.cuh"
 #include "ppu_kernels/config.h"
 #include "ppu_kernels/bit_utils.cuh"
@@ -375,11 +376,8 @@ public:
 
     static __device__ __forceinline__
     uint32_t sw_msk(uint32_t e) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-        return 0;
-#else
+        if constexpr (!topk_arch::DeviceArchTraits::kUseAiuTileSwizzle) return 0;
         return (e >> SWIZZLE_SHIFT) & SWIZZLE_MASK;
-#endif
     }
     static __device__ __forceinline__
     uint32_t sw_elem(uint32_t e) {
@@ -387,11 +385,8 @@ public:
     }
     static __device__ __forceinline__
     uint32_t sw_b128(uint32_t u) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-        return u;
-#else
+        if constexpr (!topk_arch::DeviceArchTraits::kUseAiuTileSwizzle) return u;
         return u ^ ((u >> 3) & (7));
-#endif
     }
 
     struct EqGtPrefix { uint32_t start_pos_in_collector; uint32_t eq_quota; };
@@ -552,27 +547,27 @@ public:
         auto copy_one_seg = [&](uint32_t dst_seg_idx, uint32_t global_seg_idx) {
             static_assert(sizeof(ValueT) == 2);
             uint32_t dst = ku::shared_address(dst_base + dst_seg_idx * NUM_ELEMS_PER_SEG);
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 100
-            const auto* row = static_cast<const char*>(tensor_map.input) + uint64_t(batch_idx) * tensor_map.stride_input_batch_bytes;
-            // On Zhenwu 810E, linear addressing is faster in BF16 TopK benchmarks despite more TSM bank conflicts for now.
-            asm volatile(
-                "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.padz.linear.b16 "
-                "[%0], [%1], {%2, %3, %4, %5, %6, %7}, {%8, %9, %10, %11};\n"
-                :: "r"(dst), "l"(row), "r"(1), "r"(1), "r"(end_vocab_idx),
-                   "r"(0), "r"(0), "r"(global_seg_idx * NUM_ELEMS_PER_SEG),
-                   "r"(1), "r"(1), "r"(NUM_ELEMS_PER_SEG), "r"(1)
-                : "memory");
-#else
-            asm volatile(
-                "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.swzl.b16 "
-                "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
-                :: "r"(dst), "l"(tensor_map.input),
-                   "r"(NUM_ELEMS_PER_AIU_ROW), "r"(tensor_map.num_rows), "r"(tensor_map.batch_size),
-                   "r"(NUM_ELEMS_PER_AIU_ROW), "r"(NUM_AIU_ROWS_PER_SEG), "r"(1),
-                   "l"((uint64_t)NUM_BYTES_PER_AIU_ROW), "l"(tensor_map.stride_input_batch_bytes),
-                   "r"(0), "r"(global_seg_idx * NUM_AIU_ROWS_PER_SEG), "r"(batch_idx), "r"(0)
-                : "memory");
-#endif
+            if constexpr (!topk_arch::DeviceArchTraits::kUseAiuTileSwizzle) {
+                const auto* row = static_cast<const char*>(tensor_map.input) + uint64_t(batch_idx) * tensor_map.stride_input_batch_bytes;
+                // On Zhenwu 810E, linear addressing is faster in BF16 TopK benchmarks despite more TSM bank conflicts for now.
+                asm volatile(
+                    "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.padz.linear.b16 "
+                    "[%0], [%1], {%2, %3, %4, %5, %6, %7}, {%8, %9, %10, %11};\n"
+                    :: "r"(dst), "l"(row), "r"(1), "r"(1), "r"(end_vocab_idx),
+                       "r"(0), "r"(0), "r"(global_seg_idx * NUM_ELEMS_PER_SEG),
+                       "r"(1), "r"(1), "r"(NUM_ELEMS_PER_SEG), "r"(1)
+                    : "memory");
+            } else {
+                asm volatile(
+                    "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.swzl.b16 "
+                    "[%0], [%1], {%2, %3, %4}, {%5, %6, %7}, {%8, %9}, {%10, %11, %12}, %13;\n"
+                    :: "r"(dst), "l"(tensor_map.input),
+                       "r"(NUM_ELEMS_PER_AIU_ROW), "r"(tensor_map.num_rows), "r"(tensor_map.batch_size),
+                       "r"(NUM_ELEMS_PER_AIU_ROW), "r"(NUM_AIU_ROWS_PER_SEG), "r"(1),
+                       "l"((uint64_t)NUM_BYTES_PER_AIU_ROW), "l"(tensor_map.stride_input_batch_bytes),
+                       "r"(0), "r"(global_seg_idx * NUM_AIU_ROWS_PER_SEG), "r"(batch_idx), "r"(0)
+                    : "memory");
+            }
         };
 
         if (IS_INIT && num_perm_segs == 0) {

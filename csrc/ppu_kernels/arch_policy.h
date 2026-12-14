@@ -4,9 +4,9 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace topk_select_fp32 {
+namespace topk_arch {
 
-enum class PpuTarget : uint32_t { Ppu10 = 100, Ppu15 = 150 };
+enum class PpuTarget : uint32_t { Ppu10 = 100, Ppu15 = 150, Ppu17 = 170 };
 
 struct StreamBand {
     uint32_t min_vocab_exclusive = 0;
@@ -19,6 +19,22 @@ struct StreamBand {
             uint64_t(batch_size) >= uint64_t(min_waves) * sched_units &&
             (!max_waves_exclusive || uint64_t(batch_size) < uint64_t(max_waves_exclusive) * sched_units);
     }
+};
+
+// Keep launch arguments within the existing kernel parameter layout.
+struct Bf16LaunchPolicy {
+    uint8_t paged_coop_row_limit = 16;
+    uint8_t paged_persistent_waves = 1;
+    uint8_t small_k_mid_persistent_waves = 1;
+    bool use_k1024_compact_candidates = false;
+};
+
+struct Bf16ArchPolicy : Bf16LaunchPolicy {
+    static constexpr bool single_wave(uint32_t rows, uint32_t units) { return rows <= units; }
+    static constexpr uint32_t paged_short_wide_cta_limit(uint32_t units) { return units + 1; }
+    static constexpr uint32_t short_seven_wave_limit(uint32_t units) { return 7 * units; }
+    static constexpr uint32_t short_large_batch_limit(uint32_t units) { return (600 * units + 19) / 39; }
+    static constexpr uint32_t k1024_coop_row_limit(uint32_t units) { return 16 * units / 39; }
 };
 
 struct ArchPolicy {
@@ -36,6 +52,7 @@ struct ArchPolicy {
     float sampler_buckets_waves = 1.0f;
     StreamBand k512_stream_band{};
     StreamBand k2048_stream_band{};
+    Bf16ArchPolicy bf16{};
 
     constexpr uint32_t ctas_per_unit(uint32_t threads) const {
         return max_threads_per_unit / threads;
@@ -65,8 +82,10 @@ inline constexpr ArchPolicy make_arch_policy(PpuTarget target, uint32_t units, u
         case PpuTarget::Ppu15:
             return {target, units, optin_smem, 2048, 32768,
                     /*use_tuned_indexer=*/true, /*use_tuned_sampler=*/true, /*use_tuned_public=*/true};
+        case PpuTarget::Ppu17:
+            break;  // Reserved until hardware validation.
     }
     throw std::invalid_argument("DeepSelect PPU: unsupported policy target");
 }
 
-}  // namespace topk_select_fp32
+}  // namespace topk_arch

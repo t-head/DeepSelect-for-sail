@@ -2,12 +2,8 @@
 
 #include <ATen/ATen.h>
 #include <algorithm>
-#include <charconv>
-#include <cstdlib>
-#include <string_view>
 #include <optional>
 #include "structs.h"
-#include "topk_arch_policy.h"
 #include "indexer/indexer.h"
 #include "sampler/sampler.h"
 
@@ -502,24 +498,6 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
         }
     }
     return result;
-}
-
-inline void apply_test_policy_overrides(ArchPolicy& policy) {
-    if (const char* generic = std::getenv("DEEP_SELECT_FORCE_GENERIC_POLICY");
-        generic && std::string_view(generic) == "1") {
-        policy.use_tuned_indexer = false;
-        policy.use_tuned_sampler = false;
-        policy.use_tuned_public = false;
-    }
-    if (const char* limit = std::getenv("DEEP_SELECT_TEST_MAX_SMEM_BYTES")) {
-        const std::string_view text(limit);
-        const auto end = text.data() + text.size();
-        uint32_t bytes = 0;
-        const auto parsed = std::from_chars(text.data(), end, bytes);
-        TORCH_CHECK(parsed.ec == std::errc{} && parsed.ptr == end && bytes,
-                    "DEEP_SELECT_TEST_MAX_SMEM_BYTES must be a positive integer");
-        policy.max_optin_smem_bytes = std::min(policy.max_optin_smem_bytes, bytes);
-    }
 }
 
 template<typename Index>
