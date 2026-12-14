@@ -182,6 +182,13 @@ def build_cases(quick=False, dtype=torch.bfloat16):
                                        (257, 10241, "normal"), (512, 12288, "positive-subnormals")):
         add("ragged-fit-geometry", batch, width, 512, distribution=distribution, end=True, offset=True)
 
+    if dtype == torch.float32:
+        for batch, width, k in ((64, 129280, 1024), (256, 129280, 1024), (64, 65792, 512)):
+            for variant in (4, 6):
+                for distribution in ("normal", "zeros"):
+                    add(f"sampler-finish-{distribution}", batch, width, k, variant=variant,
+                        distribution=distribution, offset=True, kind="sampler-finish", quick=True)
+
     return [case for case in cases if case.quick] if quick else cases
 
 
@@ -253,6 +260,8 @@ def run_case(case):
         check_preallocated_reuse(p)
     else:
         t = length_case(p) if case.kind == "lengths" else generate_testcase(p)
+        if case.kind == "sampler-finish":
+            t.input.mul_(32).round_()
         check_result(p, t, call_topk(p, t))
 
 
@@ -260,26 +269,42 @@ def run_case(case):
 def run_stream_checks(dtype):
     device_module = torch.get_device_module(torch.accelerator.current_accelerator())
     stream = device_module.Stream()
-    for return_value in (False, True):
-        p = TestParam(128, 16384, 512, 290, dtype=dtype,
-                      return_value=return_value, enable_end_position=True,
-                      enable_output_idx_offset=True)
+    cases = [
+        Case(f"stream/rv{int(return_value)}", TestParam(
+            128, 16384, 512, 290, dtype=dtype, return_value=return_value,
+            enable_end_position=True, enable_output_idx_offset=True))
+        for return_value in (False, True)
+    ]
+    cases.extend(case for case in build_cases(quick=True, dtype=dtype)
+                 if case.kind == "sampler-finish")
+    for case in cases:
+        p = case.param
+        output = None
         with device_module.stream(stream):
             data = generate_testcase(p)
-            result = call_topk(p, data)
+            if case.kind == "sampler-finish":
+                output = torch.full((p.batch_size, 3, p.topk), -1, dtype=p.out_idx_dtype)
+                data.input.mul_(32).round_()
+            result = call_topk(p, data, None if output is None else output[:, 1])
         stream.synchronize()
         check_result(p, data, result)
 
         graph = device_module.CUDAGraph()
         with device_module.graph(graph, stream=stream):
             result = call_topk(p, data, result[1])
-        for _ in range(2):
+        for replay in range(2):
             with device_module.stream(stream):
-                data.input.neg_()
+                if case.kind == "sampler-finish" and p.distribution == "normal":
+                    data.input.normal_().mul_(4 if replay else 32).round_()
+                else:
+                    data.input.neg_()
                 graph.replay()
             stream.synchronize()
             check_result(p, data, result)
-        print(f"PASS: non-default stream and graph replay dtype={dtype} return_value={return_value}", flush=True)
+            if output is not None:
+                assert result[1].data_ptr() == output[:, 1].data_ptr(), "strided output not reused"
+                assert (output[:, ::2] == -1).all(), "strided output padding changed"
+        print(f"PASS: non-default stream and graph replay {case.name}", flush=True)
     return 0
 
 
