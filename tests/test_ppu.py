@@ -78,6 +78,12 @@ def build_cases(quick=False, dtype=torch.bfloat16):
 
     add("short-nan", 3, 511, 512, distribution="negative-nan", quick=True)
 
+    if dtype == torch.float32:
+        for batch in (64, 256):
+            add("vocab-pivot-k1024", batch, 129280, 1024, variant=4, quick=True)
+            add("vocab-pivot-k1024-ties", batch, 129280, 1024, variant=4,
+                distribution="zeros", offset=True, quick=True)
+
     for width in (8193, 16385):
         for variant in range(8):
             add("output-options", 3, width, 1024, variant=variant,

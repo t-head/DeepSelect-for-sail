@@ -11,6 +11,8 @@ struct SamplerPlan {
     SamplerRoute route = SamplerRoute::none;
     int64_t workspace_words = 0;
     bool multi_bin = false;
+    bool stratified_pivot = false;
+    bool ordered_draft_pivot = false;
 };
 
 SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy);

@@ -966,7 +966,7 @@ __device__ __forceinline__ uint32_t rank_sample_key(uint32_t key, uint32_t* exch
     return key;
 }
 
-template<bool MIDPOINT_VEC>
+template<bool MIDPOINT_VEC, uint32_t SampleRankOverride = 0>
 __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
     __shared__ uint32_t exchange[THREADS];
     const auto* input = static_cast<const uint32_t*>(args.input) +
@@ -1009,7 +1009,31 @@ __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
         rank = (factor * sample_hits - 1) / (2 * args.vocab_size);
     }
     if (args.topk <= 512) rank += (rank + 7) / 8;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    if constexpr (SampleRankOverride != 0) rank = SampleRankOverride;
+#endif
     if (threadIdx.x == rank) *state = {key, 0, 0, 0};
+}
+
+// Only for the M890 unordered, int32, K1024/V129280 route. More row-jittered
+// strata make the initial cutoff less sensitive to the sampled locations.
+__global__ __launch_bounds__(THREADS) void estimate_pivot_stratified(TopkSelectArgs args) {
+    constexpr uint32_t samples = 8192;
+    constexpr uint32_t pivot_rank = 88;
+    __shared__ uint32_t exchange[THREADS];
+    const auto* input = static_cast<const uint32_t*>(args.input) +
+                        uint64_t(blockIdx.x) * args.stride_input_batch;
+    uint32_t key = 0;
+    #pragma unroll
+    for (uint32_t j = 0; j < samples / (4 * THREADS); ++j) {
+        const auto col = sampler_column<samples>(4 * (threadIdx.x + j * THREADS),
+                                                  args.vocab_size, blockIdx.x);
+        const auto v = *reinterpret_cast<const uint4*>(input + col);
+        key = max(key, max(max(census_key(v.x), census_key(v.y)),
+                           max(census_key(v.z), census_key(v.w))));
+    }
+    key = rank_sample_key(key, exchange);
+    if (threadIdx.x == pivot_rank) *row_state(args, blockIdx.x) = {key, 0, 0, 0};
 }
 
 template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE>
@@ -1260,7 +1284,9 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
 
 }  // namespace pivot
 
-static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
+static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args,
+                                uint32_t out_index_bytes, bool stratified_pivot,
+                                bool ordered_draft_pivot) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     const uint32_t packed_stride = (mask_stride << 1) | uint32_t(out_index_bytes == 8u);
     const bool large_score_matrix = args.batch_size >= 512 ||
@@ -1272,7 +1298,14 @@ static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs&
         constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
         constexpr int tile = scan_threads * vectors * 4;
         constexpr uint32_t rows_per_retry = LARGE ? 16 : 1;
-        sequence.add(pivot::estimate_pivot<LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        if (!LARGE && stratified_pivot && out_index_bytes == 4) {
+            sequence.add(pivot::estimate_pivot_stratified, args.batch_size, pivot::THREADS, 0, args);
+        } else if (!LARGE && ordered_draft_pivot && out_index_bytes == 4) {
+            sequence.add(pivot::estimate_pivot<false, 54>, args.batch_size,
+                         pivot::THREADS, 0, args);
+        } else {
+            sequence.add(pivot::estimate_pivot<LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        }
         dim3 tiles((args.vocab_size + tile - 1) / tile, args.batch_size);
         sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates, args.batch_size, pivot::FINISH_THREADS, 0,
