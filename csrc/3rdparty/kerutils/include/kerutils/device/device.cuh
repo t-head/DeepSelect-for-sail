@@ -7,6 +7,12 @@
 
 namespace kerutils {
 
+#if defined(__HGGC_ARCH__)
+inline constexpr unsigned kDeviceArch = __HGGC_ARCH__;
+#else
+inline constexpr unsigned kDeviceArch = 0;
+#endif
+
 __device__ __forceinline__ uint32_t shared_address(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }

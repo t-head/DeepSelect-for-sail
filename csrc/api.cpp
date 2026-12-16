@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <vector>
 
 #include <torch/extension.h>
 
@@ -13,7 +14,7 @@
 #include "ppu_kernels/v3_fp32/topk_select.h"
 #include "structs.h"
 
-using topk_select_fp32::PpuTarget;
+using topk_arch::PpuTarget;
 
 static std::optional<PpuTarget> runtime_ppu_target(const hggcDeviceProp& properties) {
     if (properties.major == 8 && properties.minor == 0)
@@ -24,28 +25,23 @@ static std::optional<PpuTarget> runtime_ppu_target(const hggcDeviceProp& propert
 }
 
 struct ValidatedPpu {
-    int device = -1;
-    hggcDeviceProp properties{};
-    PpuTarget target = PpuTarget::Ppu15;
-    std::optional<topk_select_fp32::ArchPolicy> fp32_policy;
+    hggcDeviceProp properties;
+    topk_arch::ArchPolicy policy;
 
-    const topk_select_fp32::ArchPolicy& policy() {
-        using namespace topk_select_fp32;
-        if (!fp32_policy) {
-            auto value = make_arch_policy(target, properties.multiProcessorCount,
-                                          properties.sharedMemPerBlockOptin,
-                                          properties.maxThreadsPerMultiProcessor);
-            apply_test_policy_overrides(value);
-            validate_arch_policy(value);
-            fp32_policy = value;
-        }
-        return *fp32_policy;
+    void configure(TopkSelectArgs& args) const {
+        args.shared_memory_size_per_sm = properties.sharedMemPerBlockOptin;
+        args.num_sms = policy.sched_units;
+        args.bf16 = policy.bf16;
     }
 };
 
-static ValidatedPpu& validated_ppu(int device) {
-    static thread_local ValidatedPpu cached;
-    if (cached.device == device) return cached;
+static thread_local std::vector<std::optional<ValidatedPpu>> device_cache;
+
+static const ValidatedPpu& validated_ppu(int device) {
+    TORCH_CHECK(device >= 0, "Invalid PPU device");
+    if (size_t(device) >= device_cache.size()) device_cache.resize(size_t(device) + 1);
+    auto& cached = device_cache[device];
+    if (cached) return *cached;
     hggcDeviceProp properties{};
     const auto status = hggcGetDeviceProperties(&properties, device);
     TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
@@ -55,8 +51,11 @@ static ValidatedPpu& validated_ppu(int device) {
                 "); supported architecture codes are ",
                 static_cast<uint32_t>(PpuTarget::Ppu10), " and ",
                 static_cast<uint32_t>(PpuTarget::Ppu15));
-    cached = {device, properties, *target, std::nullopt};
-    return cached;
+    auto policy = topk_arch::make_arch_policy(*target, properties.multiProcessorCount,
+                                              properties.sharedMemPerBlockOptin,
+                                              properties.maxThreadsPerMultiProcessor);
+    topk_select_fp32::validate_arch_policy(policy);
+    return cached.emplace(ValidatedPpu{properties, policy});
 }
 
 template<typename OutIdxT, bool SortedIndex, bool ReturnValue>
@@ -82,13 +81,26 @@ static void dispatch_topk(const TopkSelectArgs &args, bool single_wave) {
     }
 }
 
+static bool wants_workspace(const TopkSelectArgs& args, bool paged, at::ScalarType index_type) {
+    if (paged)
+        return args.batch_size <= args.bf16.paged_coop_row_limit && args.vocab_size >= 524288 &&
+               topk_select_bf16_normal::can_use_paged_k512(args);
+    const bool ragged_k1024 = args.topk > 512 && index_type == at::kInt &&
+                              !args.sorted_index && !args.return_value && args.end_ptr;
+    const auto rows = ragged_k1024 ? topk_arch::Bf16ArchPolicy::k1024_coop_row_limit(args.num_sms)
+                                   : PPU_TOPK_MAX_SPLIT_BATCH;
+    return args.batch_size <= rows && args.vocab_size > 131072 && args.topk <= 1024;
+}
+
 static torch::Tensor allocate_cooperative_workspace(const torch::Tensor &input, TopkSelectArgs &args) {
-    int supported = 0;
-    const auto status = hggcDeviceGetAttribute(&supported, hggcDevAttrCooperativeLaunch, input.get_device());
-    TORCH_CHECK(status == hggcSuccess, hggcGetErrorString(status));
-    if (!supported) return {};
-    auto workspace = torch::empty({args.batch_size, PPU_TOPK_SPLIT_COUNT, PPU_TOPK_SPLIT_WORKSPACE_SLOTS},
-                                  input.options().dtype(at::kInt));
+    torch::Tensor workspace;
+    try {
+        workspace = torch::empty({args.batch_size, PPU_TOPK_SPLIT_COUNT, PPU_TOPK_SPLIT_WORKSPACE_SLOTS},
+                                 input.options().dtype(at::kInt));
+    } catch (const c10::OutOfMemoryError&) {
+        args.ppu_workspace = nullptr;
+        return {};
+    }
     args.ppu_workspace = workspace.data_ptr();
     return workspace;
 }
@@ -268,6 +280,7 @@ void topk(
         (uint32_t)batch_size,
         (uint32_t)vocab_size,
         (uint32_t)topk,
+        0,
 
         input.data_ptr(),
         ku::get_optional_tensor_ptr<void>(output_value),
@@ -289,24 +302,23 @@ void topk(
 
     c10::cuda::CUDAGuard input_device_guard(input.device());
     const auto device = input.get_device();
-    auto& device_state = validated_ppu(device);
-    const auto& properties = device_state.properties;
-    args.shared_memory_size_per_sm = properties.sharedMemPerBlockOptin;
+    const auto& device_state = validated_ppu(device);
+    device_state.configure(args);
     args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(device).stream());
 
     TORCH_CHECK(output_index_t == at::kInt || output_index_t == at::kLong,
                 "output_idx dtype must be torch.int32 or torch.int64");
     if (batch_size == 0) return;
     if (is_fp32) {
-        dispatch_fp32(args, input, end, output_idx_offset, output_value, output_index, device_state.policy());
+        dispatch_fp32(args, input, end, output_idx_offset, output_value, output_index, device_state.policy);
         return;
     }
 
     torch::Tensor cooperative_workspace;
-    if (batch_size <= PPU_TOPK_MAX_SPLIT_BATCH && vocab_size > 131072 && topk <= 1024)
+    if (device_state.properties.cooperativeLaunch && wants_workspace(args, false, output_index_t))
         cooperative_workspace = allocate_cooperative_workspace(input, args);
 
-    const bool single_wave = batch_size <= properties.multiProcessorCount;
+    const bool single_wave = topk_arch::Bf16ArchPolicy::single_wave(args.batch_size, args.num_sms);
     if (output_index_t == at::kInt) {
         dispatch_topk<int32_t>(args, single_wave);
     } else {
@@ -367,8 +379,9 @@ static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pa
     TORCH_CHECK(!paged_output_overlaps(out, pages), "output_idx must not overlap page_table");
     TORCH_CHECK(!end || !paged_output_overlaps(out, *end), "output_idx must not overlap end");
     c10::cuda::CUDAGuard guard(input.device());
-    validated_ppu(input.get_device());
+    const auto& device_state = validated_ppu(input.get_device());
     TopkSelectArgs args{};
+    device_state.configure(args);
     args.batch_size = rows; args.vocab_size = width; args.topk = k;
     args.input = input.data_ptr(); args.output_index = out.data_ptr();
     args.stride_input_batch = input.stride(0); args.stride_output_index_batch = out.stride(0);
@@ -376,7 +389,7 @@ static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pa
     args.idx_oob_fill_value = fill; args.sorted_index = sorted_index; args.abort_when_nan_found = abort_nan;
     args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(input.get_device()).stream());
     torch::Tensor cooperative_workspace;
-    if (rows <= PPU_TOPK_MAX_SPLIT_BATCH && width >= 524288 && topk_select_bf16_normal::can_use_paged_k512(args))
+    if (device_state.properties.cooperativeLaunch && wants_workspace(args, true, at::kInt))
         cooperative_workspace = allocate_cooperative_workspace(input, args);
     topk_select_bf16_normal::run_paged_topk(args, pages.data_ptr<int32_t>(), pages.stride(0), __builtin_ctz(page_size));
 }

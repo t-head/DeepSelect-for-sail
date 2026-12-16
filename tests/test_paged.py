@@ -1,6 +1,7 @@
 import torch
 
 from deep_select import topk_page_transform
+from lib import check_workspace_oom
 
 
 @torch.inference_mode()
@@ -47,24 +48,43 @@ def test_paged_topk():
     assert ((slots[1] >= 700 * 64) & (slots[1] < 703 * 64)).all()
 
 
-@torch.inference_mode()
-def test_paged_parallel_rows():
+def check_parallel_rows(rows, width, *, force_oom=False):
     device = torch.accelerator.current_accelerator()
-    for rows, width in ((768, 6144), (650, 12288), (2048, 12288), (15, 524288), (4, 1048576)):
-        scores = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
-        end = torch.full((rows,), width, dtype=torch.int32, device=device)
-        end[:2] = torch.tensor([511, 513], dtype=torch.int32, device=device)
-        pages = torch.randperm(width // 64, device=device).int().expand(rows, -1)
-        inverse = pages[0].argsort()
-        out = topk_page_transform(scores, 512, page_table=pages, page_size=64, end=end)
+    scores = torch.randn(rows, width, dtype=torch.bfloat16, device=device)
+    end = torch.full((rows,), width, dtype=torch.int32, device=device)
+    end[:2] = torch.tensor([511, 513], dtype=torch.int32, device=device)
+    pages = torch.randperm(width // 64, device=device).int().expand(rows, -1)
+    inverse = pages[0].argsort()
+
+    def check(out):
         for row in (0, 1, rows - 1):
             length = int(end[row])
             count = min(512, length)
             assert (out[row, count:] == -1).all()
             slots = out[row, :count].long()
+            assert ((slots >= 0) & (slots < width)).all()
             indices = inverse[slots // 64] * 64 + slots % 64
             assert indices.unique().numel() == count and (indices < length).all()
             assert torch.equal(scores[row, indices].sort(descending=True).values, scores[row, :length].topk(count).values)
+
+    def launch(out=None):
+        return topk_page_transform(scores, 512, page_table=pages, page_size=64, end=end, output_idx=out)
+
+    if force_oom:
+        out = torch.empty((rows, 512), device=device, dtype=torch.int32)
+        check_workspace_oom(lambda: launch(out), out, check)
+    else:
+        check(launch())
+
+
+@torch.inference_mode()
+def test_paged_parallel_rows():
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    limit = props.multi_processor_count if (props.major, props.minor) == (8, 0) else 16
+    for rows, width in ((768, 6144), (650, 12288), (2048, 12288), (15, 524288), (4, 1048576),
+                        (limit + 1, 524288)):
+        check_parallel_rows(rows, width)
+    check_parallel_rows(limit, 524288, force_oom=True)
 
 
 @torch.inference_mode()
@@ -134,7 +154,7 @@ def test_paged_nan_fills_row():
 
 if __name__ == '__main__':
     test_paged_topk()
-    test_paged_parallel_rows()
     test_paged_output_overlap()
     test_paged_end_out_of_range()
     test_paged_nan_fills_row()
+    test_paged_parallel_rows()

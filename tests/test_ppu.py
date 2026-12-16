@@ -6,7 +6,7 @@ import traceback
 import torch
 
 import deep_select
-from lib import TestParam, Testcase, call_topk, check_result, generate_testcase
+from lib import TestParam, Testcase, call_topk, check_result, check_workspace_oom, generate_testcase
 
 
 @dataclass
@@ -182,7 +182,31 @@ def build_cases(quick=False, dtype=torch.bfloat16):
                                        (257, 10241, "normal"), (512, 12288, "positive-subnormals")):
         add("ragged-fit-geometry", batch, width, 512, distribution=distribution, end=True, offset=True)
 
+    if dtype == torch.bfloat16:
+        units = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        threshold = 8 * units
+        for k in (513, 1024):
+            for batch, width in ((threshold - 1, 65536), (threshold, 16384), (threshold, 16385),
+                                 (threshold, 65536), (threshold, 65537)):
+                add("compact-boundary", batch, width, k, end=True, offset=True, kind="compact",
+                    quick=k == 1024 and width == 16385)
+        limit = 16 * units // 39
+        add("cooperative-boundary", limit + 1, 524288, 1024, end=True)
+        add("cooperative-oom", limit, 524288, 1024, end=True, kind="oom")
+
     return [case for case in cases if case.quick] if quick else cases
+
+
+def compact_case(p):
+    t = generate_testcase(p)
+    k, n = p.topk, p.vocab_size
+    t.end[:7] = torch.tensor([0, k - 1, k, k + 1, n, n, n - 1], dtype=torch.int32, device=t.input.device)
+    # A tie across the cutoff, an all-equal row, and a NaN outside the valid prefix.
+    t.input[4:6].zero_()
+    t.input[4, :k - 1] = 2
+    t.input[4, k - 1:k + 9] = 1
+    t.input[6, -1] = float("nan")
+    return t
 
 
 def length_case(p):
@@ -251,6 +275,14 @@ def run_case(case):
     p = case.param
     if case.kind == "reuse":
         check_preallocated_reuse(p)
+    elif case.kind == "oom":
+        t = generate_testcase(p)
+        t.end[-1] = p.vocab_size
+        out = torch.empty((p.batch_size, p.topk), dtype=p.out_idx_dtype, device=t.input.device)
+        check_workspace_oom(lambda: call_topk(p, t, out), out, lambda result: check_result(p, t, result))
+    elif case.kind == "compact":
+        t = compact_case(p)
+        check_result(p, t, call_topk(p, t))
     else:
         t = length_case(p) if case.kind == "lengths" else generate_testcase(p)
         check_result(p, t, call_topk(p, t))

@@ -42,7 +42,8 @@ def build_options():
     device_flags = [
         "-U__HGGC_NO_HALF_OPERATORS__", "-U__HGGC_NO_HALF_CONVERSIONS__",
         "-U__HGGC_NO_HALF2_OPERATORS__", "-U__HGGC_NO_BFLOAT16_CONVERSIONS__",
-        "--expt-relaxed-constexpr", "--expt-extended-lambda", "--use_fast_math", "--ftz=false", "-lineinfo",
+        "--expt-relaxed-constexpr", "--expt-extended-lambda",
+        "--prec-div=false", "--prec-sqrt=false", "--fmad=true", "--ftz=false", "-lineinfo",
     ]
     if os.environ.get("DEEP_SELECT_PPU_NO_SIMT", "1") == "1":
         device_flags.append("--no-simt")

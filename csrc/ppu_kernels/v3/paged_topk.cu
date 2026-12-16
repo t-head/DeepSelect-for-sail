@@ -40,7 +40,7 @@ void launch_short(const TopkSelectArgs &args, const int32_t *pages, uint64_t str
 
 template<uint32_t Capacity>
 void launch_short_adaptive(const TopkSelectArgs &args, const int32_t *pages, uint64_t stride, uint32_t bits) {
-    if (args.batch_size <= 40)
+    if (args.batch_size <= topk_arch::Bf16ArchPolicy::paged_short_wide_cta_limit(args.num_sms))
         launch_short<Capacity, Capacity == 2048 ? 256 : 512>(args, pages, stride, bits);
     else
         launch_short<Capacity, Capacity <= 4096 ? 128 : 256>(args, pages, stride, bits);
@@ -134,7 +134,7 @@ __device__ __forceinline__ uint32_t candidate_mask(uint4 values, uint32_t lower_
 }
 
 template<uint32_t Threads>
-__global__ __launch_bounds__(Threads, 16) void paged_compact_topk_kernel(
+__global__ PPU_LAUNCH_BOUNDS(Threads, 8, 16) void paged_compact_topk_kernel(
         __grid_constant__ const TopkSelectArgs args, const int32_t *pages, uint64_t stride, uint32_t bits) {
     using Short = FittedRagged<PagedConfig, Threads, 8192, true>;
     using Sampler = TopkSelectKernelBF16SampledLong<PagedConfig, Threads, 1024>;
@@ -260,9 +260,8 @@ void launch_compact(const TopkSelectArgs &args, const int32_t *pages, uint64_t s
     constexpr size_t scratch = std::max(sizeof(typename Short::SharedMemoryPlan), size_t(2048 * sizeof(uint32_t)));
     static_assert(scratch >= sizeof(typename FittedRagged<PagedConfig, threads, 2048, true>::SharedMemoryPlan));
     static_assert(scratch >= sizeof(typename FittedRagged<PagedConfig, threads, 4096, true>::SharedMemoryPlan));
-    int device, units, active;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t units = args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, paged_compact_topk_kernel<threads>, threads, scratch));
     if (active <= 0 || args.batch_size < uint32_t(units * active))
         return launch_short_adaptive<8192>(args, pages, stride, bits);
@@ -272,7 +271,7 @@ void launch_compact(const TopkSelectArgs &args, const int32_t *pages, uint64_t s
 
 using PagedPacked = PackedPersistent<PagedConfig>;
 
-__launch_bounds__(PagedPacked::NUM_THREADS, 16)
+PPU_LAUNCH_BOUNDS(PagedPacked::NUM_THREADS, 4, 16)
 __global__ void paged_persistent_topk_kernel(__grid_constant__ const TopkSelectArgs args,
                                             const int32_t *pages, uint64_t stride, uint32_t bits) {
     select_persistent_rows<PagedPacked>(args, [=](uint32_t row) {
@@ -282,13 +281,12 @@ __global__ void paged_persistent_topk_kernel(__grid_constant__ const TopkSelectA
 
 void launch_persistent(const TopkSelectArgs &args, const int32_t *pages, uint64_t stride, uint32_t bits) {
     constexpr uint32_t size = sizeof(PagedPacked::SplitSharedMemoryPlan);
-    int device, units, active;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t units = args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcFuncSetAttribute(paged_persistent_topk_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, size));
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, paged_persistent_topk_kernel, 128, size));
     if (active <= 0) return launch_sampled<128, true>(args, pages, stride, bits);
-    uint32_t blocks = min(args.batch_size, uint32_t(units * active));
+    uint32_t blocks = min(args.batch_size, uint32_t(units * active) * args.bf16.paged_persistent_waves);
     ku::launch_kernel(ku::KernelLaunchConfig{dim3(blocks), dim3(128), size, args.stream},
                       paged_persistent_topk_kernel, args, pages, stride, bits);
 }
@@ -334,9 +332,8 @@ __global__ void paged_cooperative_topk_kernel(__grid_constant__ const TopkSelect
 void launch_cooperative(TopkSelectArgs args, const int32_t *pages, uint64_t stride, uint32_t bits) {
     constexpr size_t size = sizeof(PagedSplit::SplitSharedMemoryPlan);
     auto kernel = paged_cooperative_topk_kernel;
-    int device, units, active;
-    KU_PPU_CHECK(hggcGetDevice(&device));
-    KU_PPU_CHECK(hggcDeviceGetAttribute(&units, hggcDevAttrMultiProcessorCount, device));
+    const uint32_t units = args.num_sms;
+    int active = 0;
     KU_PPU_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, size));
     KU_PPU_CHECK(hggcOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, PagedSplit::NUM_THREADS, size));
     args.ppu_split_count = min(PPU_TOPK_SPLIT_COUNT, uint32_t(units * active) / args.batch_size);

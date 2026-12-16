@@ -1,21 +1,13 @@
 #pragma once
 
+#include "ppu_kernels/arch_traits.cuh"
+
 #include <cassert>
 #include <cstdint>
 
 namespace topk_select_fp32 {
 
-struct DeviceArchTraits {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    static constexpr unsigned kArchCode = 150;
-    static constexpr bool kUseSwizzledSmem = true;
-    static constexpr bool kEnforceMinBlocks2 = true;
-#else
-    static constexpr unsigned kArchCode = 0;
-    static constexpr bool kUseSwizzledSmem = false;
-    static constexpr bool kEnforceMinBlocks2 = false;
-#endif
-};
+using topk_arch::DeviceArchTraits;
 
 __device__ inline bool valid_row_length(int end, uint32_t width) {
     if (end >= 0 && uint32_t(end) <= width) return true;
@@ -45,13 +37,6 @@ struct RowLengthWindow {
         return length >= min_inclusive && length <= max_inclusive;
     }
 };
-
-
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-#define PPU_FP32_LAUNCH_BOUNDS(threads, blocks) __launch_bounds__(threads, blocks)
-#else
-#define PPU_FP32_LAUNCH_BOUNDS(threads, blocks) __launch_bounds__(threads)
-#endif
 
 struct BoundedRegisterSpec {
     uint32_t capacity = 8192;

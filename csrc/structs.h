@@ -7,6 +7,8 @@
 
 #include <hggc_runtime_api.h>
 
+#include "ppu_kernels/arch_policy.h"
+
 static constexpr uint32_t INPUT_STRIDE_ALIGNMENT_REQUIREMENT = 1024; // In number of bytes
 static constexpr uint32_t OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT = 32; // In number of bytes
 
@@ -23,6 +25,7 @@ struct TopkSelectArgs {
     uint32_t batch_size;
     uint32_t vocab_size;
     uint32_t topk;
+    uint32_t num_sms;
 
     void* input;
     void* output_value;
@@ -46,9 +49,14 @@ struct TopkSelectArgs {
     hggcStream_t stream;
     void* ppu_workspace = nullptr;
     uint32_t ppu_split_count = PPU_TOPK_SPLIT_COUNT;
+    topk_arch::Bf16LaunchPolicy bf16{};
 };
+static_assert(sizeof(TopkSelectArgs) == 128 && offsetof(TopkSelectArgs, ppu_split_count) == 120);
 
 namespace topk_select_fp32 {
+
+using topk_arch::ArchPolicy;
+using topk_arch::PpuTarget;
 
 // The launchers in the device translation units supply the registered host stub,
 // launch dimensions and the optional 32-bit scalar argument. ATen stays in

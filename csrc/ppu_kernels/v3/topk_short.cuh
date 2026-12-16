@@ -839,10 +839,10 @@ void run_topk_short_select_kernel(const TopkSelectArgs &args, bool single_wave) 
             run_topk_short_select_kernel_impl<Config, 256, CAPACITY, FULL_ROW>(args);
         }
     } else {
-        if (args.batch_size > 600) {
+        if (args.batch_size > topk_arch::Bf16ArchPolicy::short_large_batch_limit(args.num_sms)) {
             constexpr uint32_t THREADS = CAPACITY == 1024 ? 64 : 128;
             run_topk_short_select_kernel_impl<Config, THREADS, CAPACITY, FULL_ROW>(args);
-        } else if (args.batch_size > (CAPACITY == 1024 ? 32 : 273)) {
+        } else if (args.batch_size > (CAPACITY == 1024 ? 32 : topk_arch::Bf16ArchPolicy::short_seven_wave_limit(args.num_sms))) {
             constexpr uint32_t THREADS = CAPACITY == 1024 ? 128 : 64;
             run_topk_short_select_kernel_impl<Config, THREADS, CAPACITY, FULL_ROW>(args);
         } else {

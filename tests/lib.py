@@ -80,6 +80,45 @@ def call_topk(p, data, output_idx=None):
     )
 
 
+def check_workspace_oom(launch, output, check):
+    """Check a BF16 call with preallocated output before and after a workspace OOM."""
+    dev = torch.cuda
+    dev.reset_peak_memory_stats()
+    before = dev.memory_stats()
+    result = launch()
+    dev.synchronize()
+    after = dev.memory_stats()
+    size = after["requested_bytes.all.peak"] - before["requested_bytes.all.current"]
+    assert size > 0 and after["num_ooms"] == before["num_ooms"], "expected a workspace allocation"
+    check(result)
+
+    # A successful first call must not mask missing writes in the fallback.
+    output.fill_(-2)
+    dev.synchronize()
+    previous = dev.get_per_process_memory_fraction()
+    dev.empty_cache()
+    retained = []
+    try:
+        dev.set_per_process_memory_fraction(0.0)
+        # The quota only limits new segments. Occupy reusable workspace-sized blocks.
+        for _ in range(dev.memory_reserved() // size + 1):
+            try:
+                retained.append(torch.empty(size, dtype=torch.uint8, device=output.device))
+            except torch.OutOfMemoryError:
+                break
+        else:
+            raise AssertionError("could not force a workspace OOM")
+        ooms = dev.memory_stats()["num_ooms"]
+        result = launch()
+        dev.synchronize()
+        assert dev.memory_stats()["num_ooms"] == ooms + 1, "workspace OOM fallback was not exercised"
+    finally:
+        dev.set_per_process_memory_fraction(previous)
+        retained.clear()
+    check(result)
+    print(f"PASS: BF16 workspace OOM fallback, shape={tuple(output.shape)}, workspace={size} bytes")
+
+
 def check_result(p, data, result):
     values, indices = result
     assert indices.shape == (p.batch_size, p.topk) and indices.dtype == p.out_idx_dtype, "index shape or dtype"

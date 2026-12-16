@@ -221,7 +221,7 @@ void run_topk_select_kernel(const TopkSelectArgs &args, bool single_wave) {
                 return;
             }
             if (args.vocab_size > 1024 && args.vocab_size <= 2048) {
-                if (args.batch_size <= 273)
+                if (args.batch_size <= topk_arch::Bf16ArchPolicy::short_seven_wave_limit(args.num_sms))
                     run_topk_short_select_kernel_impl<Config, 256, 2048, false, 4, 9, true, true, true, true, true>(args);
                 else
                     run_topk_short_select_kernel_impl<Config, 64, 2048, false, 16, 9, true, true, true, true, true>(args);
@@ -232,7 +232,7 @@ void run_topk_select_kernel(const TopkSelectArgs &args, bool single_wave) {
                     run_topk_short_select_kernel_impl<Config, 384, 3072, false, 4, 10, true, true, true, true, true, 2>(args);
                 else if (args.batch_size <= 64)
                     run_topk_short_select_kernel_impl<Config, 512, 4096, false, 4, 10, true, true, true, true, true, 2>(args);
-                else if (args.batch_size <= 273)
+                else if (args.batch_size <= topk_arch::Bf16ArchPolicy::short_seven_wave_limit(args.num_sms))
                     run_topk_short_select_kernel_impl<Config, 256, 4096, false, 8, 10, true, true, true, true, true>(args);
                 else if (args.vocab_size <= 3072)
                     run_topk_short_select_kernel_impl<Config, 128, 3072, false, 12, 10, true, true, true, true, true>(args);
@@ -306,7 +306,7 @@ void run_topk_select_kernel(const TopkSelectArgs &args, bool single_wave) {
                 run_topk_narrow_short<Config>(args);
                 return;
             }
-            if (args.batch_size > 600 && args.vocab_size > 4096 && args.vocab_size <= 8192) {
+            if (args.batch_size > topk_arch::Bf16ArchPolicy::short_large_batch_limit(args.num_sms) && args.vocab_size > 4096 && args.vocab_size <= 8192) {
                 run_topk_short_select_kernel_impl<Config, 256, 8192, false, 16, 9>(args);
                 return;
             }
@@ -373,6 +373,14 @@ void run_topk_select_kernel(const TopkSelectArgs &args, bool single_wave) {
     }
     if constexpr (Config::max_topk <= 1024) {
         if (args.vocab_size > 16384) {
+            if constexpr (Config::max_topk == 1024 && !Config::sorted_index && !Config::return_value &&
+                          std::is_same_v<typename Config::OutIdxT, int32_t>) {
+                if (args.bf16.use_k1024_compact_candidates && args.end_ptr &&
+                    args.batch_size >= 8 * args.num_sms && args.vocab_size <= 65536) {
+                    run_topk_single_select_impl<Config, 256, 2048, 6, 4096>(args);
+                    return;
+                }
+            }
             run_topk_sampled_long_select_kernel<Config>(args);
             return;
         }
