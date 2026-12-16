@@ -1012,7 +1012,7 @@ __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
     if (threadIdx.x == rank) *state = {key, 0, 0, 0};
 }
 
-template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE>
+template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE, bool DUAL_MASK>
 __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t mask_stride) {
     constexpr int TILE = BLOCK_THREADS * VECTORS * 4;
     static_assert(VECTORS * 4 == 32 && PIVOT_MASK_ALIGN % BLOCK_THREADS == 0);
@@ -1023,7 +1023,7 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
     const uint32_t raw_pivot = NONNEGATIVE_PIVOT ? pivot ^ 0x80000000u : ~pivot;
     const uint32_t equal_mask = raw_pivot == 0 ? 0x7fffffffu : 0xffffffffu;
 
-    uint32_t max_abs = 0;
+    uint32_t max_abs = 0, valid = 0;
     uint32_t greater = 0, equal = 0;
     #pragma unroll
     for (int j = 0; j < VECTORS; ++j) {
@@ -1034,24 +1034,45 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 uint32_t raw = bits[e];
-                max_abs = max(max_abs, raw & 0x7fffffffu);
-                bool gt, eq;
-                if constexpr (NONNEGATIVE_PIVOT) {
-                    gt = static_cast<int32_t>(raw) > static_cast<int32_t>(raw_pivot);
-                    eq = (raw & equal_mask) == raw_pivot;
+                if constexpr (DUAL_MASK) {
+                    // Neither predicate accepts a NaN. Keep both failure masks
+                    // so unordered lanes can be detected without a max reduction.
+                    const float value = __uint_as_float(raw);
+                    const float threshold = __uint_as_float(raw_pivot);
+                    const int bit = 4 * j + e;
+                    valid |= 1u << bit;
+                    greater |= uint32_t(!(value <= threshold)) << bit;
+                    equal |= uint32_t(!(value >= threshold)) << bit;
                 } else {
-                    gt = raw < raw_pivot;
-                    eq = raw == raw_pivot;
+                    max_abs = max(max_abs, raw & 0x7fffffffu);
+                    bool gt, eq;
+                    if constexpr (NONNEGATIVE_PIVOT) {
+                        gt = static_cast<int32_t>(raw) > static_cast<int32_t>(raw_pivot);
+                        eq = (raw & equal_mask) == raw_pivot;
+                    } else {
+                        gt = raw < raw_pivot;
+                        eq = raw == raw_pivot;
+                    }
+                    greater |= uint32_t(gt) << (4 * j + e);
+                    equal |= uint32_t(eq) << (4 * j + e);
                 }
-                greater |= uint32_t(gt) << (4 * j + e);
-                equal |= uint32_t(eq) << (4 * j + e);
             }
         }
+    }
+    bool has_nan;
+    if constexpr (DUAL_MASK) {
+        // Both failed: NaN. Neither failed: equal, including signed zeros.
+        const uint32_t unordered = greater & equal;
+        equal = valid & ~(greater | equal);
+        greater &= ~unordered;
+        has_nan = unordered != 0;
+    } else {
+        has_nan = max_abs > 0x7f800000u;
     }
     if (mask_stride)
         greater_masks(args, blockIdx.y, mask_stride)[blockIdx.x * BLOCK_THREADS + threadIdx.x] = greater;
 
-    uint32_t flags = __ballot_sync(0xffffffffu, max_abs > 0x7f800000u);
+    uint32_t flags = __ballot_sync(0xffffffffu, has_nan);
     uint32_t lane = threadIdx.x & 31;
     if (flags && !lane) atomicExch(&state->nan, 1u);
     auto* pairs = reinterpret_cast<uint64_t*>(state + 1);
@@ -1080,16 +1101,16 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
     }
 }
 
-template<int VECTORS, int BLOCK_THREADS = THREADS>
+template<int VECTORS, int BLOCK_THREADS = THREADS, bool DUAL_MASK = false>
 __global__ __launch_bounds__(BLOCK_THREADS) void collect_tiles(TopkSelectArgs args, uint32_t mask_stride) {
     constexpr int TILE = BLOCK_THREADS * VECTORS * 4;
     bool full = (blockIdx.x + 1) * TILE <= args.vocab_size;
     if (row_state(args, blockIdx.y)->pivot >= 0x80000000u) {
-        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, true, true>(args, mask_stride);
-        else collect_tiles_impl<VECTORS, BLOCK_THREADS, true, false>(args, mask_stride);
+        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, true, true, DUAL_MASK>(args, mask_stride);
+        else collect_tiles_impl<VECTORS, BLOCK_THREADS, true, false, DUAL_MASK>(args, mask_stride);
     } else {
-        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, false, true>(args, mask_stride);
-        else collect_tiles_impl<VECTORS, BLOCK_THREADS, false, false>(args, mask_stride);
+        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, false, true, DUAL_MASK>(args, mask_stride);
+        else collect_tiles_impl<VECTORS, BLOCK_THREADS, false, false, DUAL_MASK>(args, mask_stride);
     }
 }
 
@@ -1260,21 +1281,24 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
 
 }  // namespace pivot
 
-static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
+static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args,
+                                 uint32_t out_index_bytes, bool compact_collect) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     const uint32_t packed_stride = (mask_stride << 1) | uint32_t(out_index_bytes == 8u);
     const bool large_score_matrix = args.batch_size >= 512 ||
         uint64_t(args.batch_size) * args.vocab_size >= 256ull * 160 * 1024;
     const uint32_t large = uint32_t(large_score_matrix && args.topk == 1024 &&
                                     args.topk * 4096u > 16u * args.vocab_size);
-    auto launch = [&]<bool LARGE>() {
+    // Retry must decode mask words with the same tile width as the collector.
+    // Keep the small-batch pivot, finish and retry grouping for compact tiles.
+    auto launch = [&]<bool LARGE, bool COMPACT = false>() {
         constexpr int vectors = 8;
-        constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
+        constexpr int scan_threads = (LARGE || COMPACT) ? 32 : pivot::THREADS;
         constexpr int tile = scan_threads * vectors * 4;
         constexpr uint32_t rows_per_retry = LARGE ? 16 : 1;
         sequence.add(pivot::estimate_pivot<LARGE>, args.batch_size, pivot::THREADS, 0, args);
         dim3 tiles((args.vocab_size + tile - 1) / tile, args.batch_size);
-        sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
+        sequence.add(pivot::collect_tiles<vectors, scan_threads, COMPACT>, tiles, scan_threads, 0, args, mask_stride);
         sequence.add(pivot::finish_pivot_candidates, args.batch_size, pivot::FINISH_THREADS, 0,
                      args, (uint32_t(LARGE) << 8) | out_index_bytes);
         const uint32_t retry_groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
@@ -1282,6 +1306,7 @@ static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs&
                      args, packed_stride);
     };
     if (large) launch.template operator()<true>();
+    else if (compact_collect && out_index_bytes == 4) launch.template operator()<false, true>();
     else launch.template operator()<false>();
 }
 

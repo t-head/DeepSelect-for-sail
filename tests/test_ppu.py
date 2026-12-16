@@ -78,6 +78,12 @@ def build_cases(quick=False, dtype=torch.bfloat16):
 
     add("short-nan", 3, 511, 512, distribution="negative-nan", quick=True)
 
+    if dtype == torch.float32:
+        for distribution in ("normal", "signed-zeros-infs", "positive-subnormals",
+                             "negative-subnormals", "negative-nan"):
+            add("verify-collector-" + distribution, 256, 129280, 1024, variant=4,
+                distribution=distribution, offset=True, quick=distribution == "normal")
+
     for width in (8193, 16385):
         for variant in range(8):
             add("output-options", 3, width, 1024, variant=variant,

@@ -51,7 +51,11 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         const int64_t row_words = PIVOT_STATE_WORDS + PIVOT_WORDS_PER_K * k +
                                   pivot_mask_stride(width, batch, k);
         const int64_t words = int64_t(batch) * row_words;
-        if (words <= PIVOT_WORKSPACE_LIMIT_WORDS) return {SamplerRoute::cooperative, words, false};
+        if (words <= PIVOT_WORKSPACE_LIMIT_WORDS) {
+            const bool compact = policy.target == PpuTarget::Ppu15 && !args.sorted_value &&
+                                 batch == 256 && width == 129280 && k == 1024;
+            return {SamplerRoute::cooperative, words, false, compact};
+        }
     }
 
     return {};
@@ -77,7 +81,7 @@ void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, con
                 if (args.topk == 1024) plan_bucket_passes<true>(sequence, args, out_index_bytes);
                 else plan_bucket_passes<false>(sequence, args, out_index_bytes);
             } else {
-                plan_row_split_pivot(sequence, args, out_index_bytes);
+                plan_row_split_pivot(sequence, args, out_index_bytes, plan.compact_collect);
             }
             return;
         case SamplerRoute::none:
