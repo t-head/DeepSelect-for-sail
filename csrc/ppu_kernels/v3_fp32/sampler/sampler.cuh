@@ -2,6 +2,7 @@
 
 #include "../topk_arch_traits.cuh"
 #include "../topk_select_common.cuh"
+#include "../topk_select_public.cuh"
 #include "ppu_kernels/utils.cuh"
 
 #include <cub/block/block_radix_sort.cuh>
@@ -966,7 +967,7 @@ __device__ __forceinline__ uint32_t rank_sample_key(uint32_t key, uint32_t* exch
     return key;
 }
 
-template<bool MIDPOINT_VEC>
+template<bool MIDPOINT_VEC, uint32_t SampleRankOverride = 0>
 __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
     __shared__ uint32_t exchange[THREADS];
     const auto* input = static_cast<const uint32_t*>(args.input) +
@@ -1009,10 +1010,34 @@ __global__ __launch_bounds__(THREADS) void estimate_pivot(TopkSelectArgs args) {
         rank = (factor * sample_hits - 1) / (2 * args.vocab_size);
     }
     if (args.topk <= 512) rank += (rank + 7) / 8;
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    if constexpr (SampleRankOverride != 0) rank = SampleRankOverride;
+#endif
     if (threadIdx.x == rank) *state = {key, 0, 0, 0};
 }
 
-template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE>
+// Only for the M890 unordered, int32, K1024/V129280 route. More row-jittered
+// strata make the initial cutoff less sensitive to the sampled locations.
+__global__ __launch_bounds__(THREADS) void estimate_pivot_stratified(TopkSelectArgs args) {
+    constexpr uint32_t samples = 8192;
+    constexpr uint32_t pivot_rank = 88;
+    __shared__ uint32_t exchange[THREADS];
+    const auto* input = static_cast<const uint32_t*>(args.input) +
+                        uint64_t(blockIdx.x) * args.stride_input_batch;
+    uint32_t key = 0;
+    #pragma unroll
+    for (uint32_t j = 0; j < samples / (4 * THREADS); ++j) {
+        const auto col = sampler_column<samples>(4 * (threadIdx.x + j * THREADS),
+                                                  args.vocab_size, blockIdx.x);
+        const auto v = *reinterpret_cast<const uint4*>(input + col);
+        key = max(key, max(max(census_key(v.x), census_key(v.y)),
+                           max(census_key(v.z), census_key(v.w))));
+    }
+    key = rank_sample_key(key, exchange);
+    if (threadIdx.x == pivot_rank) *row_state(args, blockIdx.x) = {key, 0, 0, 0};
+}
+
+template<int VECTORS, int BLOCK_THREADS, bool NONNEGATIVE_PIVOT, bool FULL_TILE, bool DUAL_MASK>
 __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t mask_stride) {
     constexpr int TILE = BLOCK_THREADS * VECTORS * 4;
     static_assert(VECTORS * 4 == 32 && PIVOT_MASK_ALIGN % BLOCK_THREADS == 0);
@@ -1023,7 +1048,7 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
     const uint32_t raw_pivot = NONNEGATIVE_PIVOT ? pivot ^ 0x80000000u : ~pivot;
     const uint32_t equal_mask = raw_pivot == 0 ? 0x7fffffffu : 0xffffffffu;
 
-    uint32_t max_abs = 0;
+    uint32_t max_abs = 0, valid = 0;
     uint32_t greater = 0, equal = 0;
     #pragma unroll
     for (int j = 0; j < VECTORS; ++j) {
@@ -1034,24 +1059,45 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
             #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 uint32_t raw = bits[e];
-                max_abs = max(max_abs, raw & 0x7fffffffu);
-                bool gt, eq;
-                if constexpr (NONNEGATIVE_PIVOT) {
-                    gt = static_cast<int32_t>(raw) > static_cast<int32_t>(raw_pivot);
-                    eq = (raw & equal_mask) == raw_pivot;
+                if constexpr (DUAL_MASK) {
+                    // Neither predicate accepts a NaN. Keep both failure masks
+                    // so unordered lanes can be detected without a max reduction.
+                    const float value = __uint_as_float(raw);
+                    const float threshold = __uint_as_float(raw_pivot);
+                    const int bit = 4 * j + e;
+                    valid |= 1u << bit;
+                    greater |= uint32_t(!(value <= threshold)) << bit;
+                    equal |= uint32_t(!(value >= threshold)) << bit;
                 } else {
-                    gt = raw < raw_pivot;
-                    eq = raw == raw_pivot;
+                    max_abs = max(max_abs, raw & 0x7fffffffu);
+                    bool gt, eq;
+                    if constexpr (NONNEGATIVE_PIVOT) {
+                        gt = static_cast<int32_t>(raw) > static_cast<int32_t>(raw_pivot);
+                        eq = (raw & equal_mask) == raw_pivot;
+                    } else {
+                        gt = raw < raw_pivot;
+                        eq = raw == raw_pivot;
+                    }
+                    greater |= uint32_t(gt) << (4 * j + e);
+                    equal |= uint32_t(eq) << (4 * j + e);
                 }
-                greater |= uint32_t(gt) << (4 * j + e);
-                equal |= uint32_t(eq) << (4 * j + e);
             }
         }
+    }
+    bool has_nan;
+    if constexpr (DUAL_MASK) {
+        // Both failed: NaN. Neither failed: equal, including signed zeros.
+        const uint32_t unordered = greater & equal;
+        equal = valid & ~(greater | equal);
+        greater &= ~unordered;
+        has_nan = unordered != 0;
+    } else {
+        has_nan = max_abs > 0x7f800000u;
     }
     if (mask_stride)
         greater_masks(args, blockIdx.y, mask_stride)[blockIdx.x * BLOCK_THREADS + threadIdx.x] = greater;
 
-    uint32_t flags = __ballot_sync(0xffffffffu, max_abs > 0x7f800000u);
+    uint32_t flags = __ballot_sync(0xffffffffu, has_nan);
     uint32_t lane = threadIdx.x & 31;
     if (flags && !lane) atomicExch(&state->nan, 1u);
     auto* pairs = reinterpret_cast<uint64_t*>(state + 1);
@@ -1080,16 +1126,16 @@ __device__ __forceinline__ void collect_tiles_impl(TopkSelectArgs args, uint32_t
     }
 }
 
-template<int VECTORS, int BLOCK_THREADS = THREADS>
+template<int VECTORS, int BLOCK_THREADS = THREADS, bool DUAL_MASK = false>
 __global__ __launch_bounds__(BLOCK_THREADS) void collect_tiles(TopkSelectArgs args, uint32_t mask_stride) {
     constexpr int TILE = BLOCK_THREADS * VECTORS * 4;
     bool full = (blockIdx.x + 1) * TILE <= args.vocab_size;
     if (row_state(args, blockIdx.y)->pivot >= 0x80000000u) {
-        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, true, true>(args, mask_stride);
-        else collect_tiles_impl<VECTORS, BLOCK_THREADS, true, false>(args, mask_stride);
+        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, true, true, DUAL_MASK>(args, mask_stride);
+        else collect_tiles_impl<VECTORS, BLOCK_THREADS, true, false, DUAL_MASK>(args, mask_stride);
     } else {
-        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, false, true>(args, mask_stride);
-        else collect_tiles_impl<VECTORS, BLOCK_THREADS, false, false>(args, mask_stride);
+        if (full) collect_tiles_impl<VECTORS, BLOCK_THREADS, false, true, DUAL_MASK>(args, mask_stride);
+        else collect_tiles_impl<VECTORS, BLOCK_THREADS, false, false, DUAL_MASK>(args, mask_stride);
     }
 }
 
@@ -1140,6 +1186,64 @@ __device__ void write_sorted(TopkSelectArgs args, const Row* state, uint32_t cou
     }
 }
 
+// The exact collector can retain more than k strictly higher scores. Select
+// the boundary among those scores without sorting the winners.
+__device__ void write_unsorted_topk(TopkSelectArgs args, const Row* state, uint32_t out_index_bytes) {
+    constexpr uint32_t WARPS = FINISH_THREADS / 32;
+    constexpr uint32_t ITEMS = FINISH_CAPACITY_MAX / FINISH_THREADS;
+    static_assert(ITEMS <= 32 && FINISH_CAPACITY_MAX % FINISH_THREADS == 0);
+    __shared__ RowShared<WARPS, false> scratch;
+    const auto* pairs = reinterpret_cast<const uint64_t*>(state + 1);
+    const uint32_t count = state->greater;
+    const uint32_t thread = threadIdx.x, warp = thread / 32, lane = thread % 32;
+    uint32_t planes[32]{};
+    uint32_t candidates = 0, lo = UINT32_MAX, hi = 0;
+    #pragma unroll
+    for (uint32_t item = 0; item < ITEMS; ++item) {
+        const uint32_t i = item * FINISH_THREADS + thread;
+        if (i < count) {
+            const uint32_t key = ordered_key_from_bits(uint32_t(pairs[i] >> 32));
+            planes[item] = key;
+            candidates |= 1u << item;
+            lo = min(lo, key);
+            hi = max(hi, key);
+        }
+    }
+    lo = __reduce_min_sync(0xffffffffu, lo);
+    hi = __reduce_max_sync(0xffffffffu, hi);
+    if (lane == 0) {
+        scratch.minima[warp] = lo;
+        scratch.maxima[warp] = hi;
+    }
+    __syncthreads();
+    lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? scratch.minima[lane] : UINT32_MAX);
+    hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? scratch.maxima[lane] : 0u);
+
+    uint32_t accepted = 0, remaining = args.topk, population = count;
+    if (lo != hi) {
+        transpose_radix_keys(planes);
+        select_digit<30, WARPS, false, false, true, false>(
+            planes, scratch, 31 - __clz(lo ^ hi), warp, lane, candidates,
+            accepted, remaining, population, nullptr, 0);
+    }
+    const auto prefix = topk_select_common::block_prefix(
+        scratch.counts[0], (__popc(accepted) << 16) | __popc(candidates));
+    const uint32_t prior_ties = min(remaining, prefix.exclusive & 0xffffu);
+    const uint32_t extra = min(remaining - prior_ties, uint32_t(__popc(candidates)));
+    for (uint32_t i = 0; i < extra; ++i) {
+        accepted |= candidates & (0u - candidates);
+        candidates &= candidates - 1;
+    }
+    uint32_t dest = (prefix.exclusive >> 16) + prior_ties;
+    while (accepted) {
+        const uint32_t item = __ffs(accepted) - 1;
+        const uint64_t pair = pairs[item * FINISH_THREADS + thread];
+        write_value_index_dyn(args, blockIdx.x, dest++, uint32_t(pair), uint32_t(pair >> 32), out_index_bytes);
+        accepted &= accepted - 1;
+    }
+}
+
+template<bool Unordered>
 __global__ __launch_bounds__(FINISH_THREADS) void finish_pivot_candidates(TopkSelectArgs args, uint32_t mode_packed) {
     const uint32_t out_index_bytes = mode_packed & 0xffu;
     const Row* state = row_state(args, blockIdx.x);
@@ -1151,11 +1255,15 @@ __global__ __launch_bounds__(FINISH_THREADS) void finish_pivot_candidates(TopkSe
     uint32_t count = max(args.topk, state->greater);
     if (count == args.topk) {
         const auto* pairs = reinterpret_cast<const uint64_t*>(state + 1);
-        uint32_t first = state->greater ? canonical_key_from_bits(uint32_t(pairs[0] >> 32)) : 0;
-        bool differs = false;
-        for (uint32_t i = threadIdx.x; i < state->greater; i += FINISH_THREADS)
-            differs |= canonical_key_from_bits(uint32_t(pairs[i] >> 32)) != first;
-        if (!args.sorted_value || !__syncthreads_or(differs)) {
+        bool direct_write = true;
+        if constexpr (!Unordered) {
+            uint32_t first = state->greater ? canonical_key_from_bits(uint32_t(pairs[0] >> 32)) : 0;
+            bool differs = false;
+            for (uint32_t i = threadIdx.x; i < state->greater; i += FINISH_THREADS)
+                differs |= canonical_key_from_bits(uint32_t(pairs[i] >> 32)) != first;
+            direct_write = !__syncthreads_or(differs);
+        }
+        if (direct_write) {
             uint32_t row = blockIdx.x;
             const uint32_t equal_offset = PIVOT_GREATER_CAPACITY_MULTIPLIER * args.topk;
             for (uint32_t i = threadIdx.x; i < count; i += FINISH_THREADS) {
@@ -1165,20 +1273,24 @@ __global__ __launch_bounds__(FINISH_THREADS) void finish_pivot_candidates(TopkSe
             return;
         }
     }
-    __shared__ union {
-        CandidateSort<1024>::TempStorage small;
-        CandidateSort<1280>::TempStorage n1280;
-        CandidateSort<1536>::TempStorage n1536;
-        CandidateSort<1792>::TempStorage n1792;
-        CandidateSort<2048>::TempStorage medium;
-        CandidateSort<3072>::TempStorage large;
-    } temp;
-    if (count <= 1024) write_sorted<1024>(args, state, count, out_index_bytes, temp.small);
-    else if (count <= 1280) write_sorted<1280>(args, state, count, out_index_bytes, temp.n1280);
-    else if (count <= 1536) write_sorted<1536>(args, state, count, out_index_bytes, temp.n1536);
-    else if (count <= 1792) write_sorted<1792>(args, state, count, out_index_bytes, temp.n1792);
-    else if (count <= 2048) write_sorted<2048>(args, state, count, out_index_bytes, temp.medium);
-    else write_sorted<3072>(args, state, count, out_index_bytes, temp.large);
+    if constexpr (Unordered) {
+        write_unsorted_topk(args, state, out_index_bytes);
+    } else {
+        __shared__ union {
+            CandidateSort<1024>::TempStorage small;
+            CandidateSort<1280>::TempStorage n1280;
+            CandidateSort<1536>::TempStorage n1536;
+            CandidateSort<1792>::TempStorage n1792;
+            CandidateSort<2048>::TempStorage medium;
+            CandidateSort<3072>::TempStorage large;
+        } temp;
+        if (count <= 1024) write_sorted<1024>(args, state, count, out_index_bytes, temp.small);
+        else if (count <= 1280) write_sorted<1280>(args, state, count, out_index_bytes, temp.n1280);
+        else if (count <= 1536) write_sorted<1536>(args, state, count, out_index_bytes, temp.n1536);
+        else if (count <= 1792) write_sorted<1792>(args, state, count, out_index_bytes, temp.n1792);
+        else if (count <= 2048) write_sorted<2048>(args, state, count, out_index_bytes, temp.medium);
+        else write_sorted<3072>(args, state, count, out_index_bytes, temp.large);
+    }
 }
 
 template<typename Kernel, uint32_t ScanThreads>
@@ -1198,10 +1310,11 @@ __device__ __forceinline__ void recover_greater_mask(
                    scratch, scratch + args.topk);
 }
 
-template<typename Kernel, uint32_t ScanThreads>
+template<typename Kernel, uint32_t ScanThreads, typename FullRow>
 __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel::Shared& smem,
                                             Row* state, uint32_t row,
-                                            uint32_t mask_stride, uint32_t out_index_bytes) {
+                                            uint32_t mask_stride, uint32_t out_index_bytes,
+                                            const FullRow& full_row) {
     const uint32_t greater = state->greater;
     auto* pairs = reinterpret_cast<uint64_t*>(state + 1);
     if (greater > finish_capacity_limit(args.topk) && greater <= PIVOT_GREATER_CAPACITY_MULTIPLIER * args.topk) {
@@ -1213,10 +1326,7 @@ __device__ __forceinline__ void recover_row(TopkSelectArgs args, typename Kernel
                greater <= args.vocab_size / 4) {
         recover_greater_mask<Kernel, ScanThreads>(args, smem, state, row, mask_stride, out_index_bytes);
     } else {
-        const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
-        Kernel::select(args, smem, row, out_index_bytes,
-                       RowScores{scores, args.vocab_size},
-                       pairs, pairs + args.topk);
+        full_row(row);
     }
 }
 
@@ -1225,17 +1335,41 @@ struct RetryStorage {
     uint32_t retries;
 };
 
-template<uint32_t RowsPerCta, uint32_t ScanThreads>
+// Share the public row selector's current implementation, not the removed
+// legacy sampler. The two storage layouts are used on disjoint paths.
+using StreamingRow = TopkSelectKernelFP32<kPublicLarge512T>;
+union StreamingRetryStorage {
+    RetryStorage recovery;
+    StreamingRow::SharedMemoryPlanFP32 scan;
+};
+
+template<uint32_t RowsPerCta, uint32_t ScanThreads, bool StreamFullRow = false>
 __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, uint32_t packed_stride) {
+    static_assert(!StreamFullRow || RowsPerCta == 1);
     const uint32_t mask_stride = packed_stride >> 1;
     const uint32_t out_index_bytes = (packed_stride & 1u) ? 8u : 4u;
     using Kernel = LowVgprRecovery;
-    __shared__ RetryStorage storage;
+    using Storage = std::conditional_t<StreamFullRow, StreamingRetryStorage, RetryStorage>;
+    __shared__ Storage workspace;
+    auto& storage = [&]() -> RetryStorage& {
+        if constexpr (StreamFullRow) return workspace.recovery;
+        else return workspace;
+    }();
     auto& smem = storage.smem;
+    auto full_row = [&](uint32_t row) {
+        if constexpr (StreamFullRow) {
+            StreamingRow::template topk_select_kernel_devfunc<false>(args, workspace.scan, out_index_bytes, row);
+        } else {
+            auto* pairs = reinterpret_cast<uint64_t*>(row_state(args, row) + 1);
+            const auto* scores = static_cast<const uint32_t*>(args.input) + uint64_t(row) * args.stride_input_batch;
+            Kernel::select(args, smem, row, out_index_bytes, RowScores{scores, args.vocab_size},
+                           pairs, pairs + args.topk);
+        }
+    };
     if constexpr (RowsPerCta == 1) {
         Row* state = row_state(args, blockIdx.x);
         if (state->nan || !needs_retry(*state, args.topk)) return;
-        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, out_index_bytes);
+        recover_row<Kernel, ScanThreads>(args, smem, state, blockIdx.x, mask_stride, out_index_bytes, full_row);
     } else {
         auto& retries = storage.retries;
         const uint32_t first = blockIdx.x * RowsPerCta;
@@ -1252,7 +1386,8 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
         __syncthreads();
         for (uint32_t mask = retries; mask; mask &= mask - 1) {
             const uint32_t row = first + __ffs(mask) - 1;
-            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride, out_index_bytes);
+            recover_row<Kernel, ScanThreads>(args, smem, row_state(args, row), row, mask_stride, out_index_bytes,
+                                             full_row);
             __syncthreads();
         }
     }
@@ -1260,28 +1395,59 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(512, 2) void retry_rows(TopkSelectArgs args, u
 
 }  // namespace pivot
 
-static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
+static void plan_row_split_pivot(KernelSequence& sequence, const TopkSelectArgs& args,
+                                uint32_t out_index_bytes, const ArchPolicy& policy,
+                                bool stratified_pivot, bool ordered_draft_pivot) {
     const uint32_t mask_stride = pivot_mask_stride(args.vocab_size, args.batch_size, args.topk);
     const uint32_t packed_stride = (mask_stride << 1) | uint32_t(out_index_bytes == 8u);
     const bool large_score_matrix = args.batch_size >= 512 ||
         uint64_t(args.batch_size) * args.vocab_size >= 256ull * 160 * 1024;
     const uint32_t large = uint32_t(large_score_matrix && args.topk == 1024 &&
                                     args.topk * 4096u > 16u * args.vocab_size);
-    auto launch = [&]<bool LARGE>() {
+    const bool stream_full_row = policy.target == PpuTarget::Ppu15 && out_index_bytes == 4 &&
+        args.vocab_size == 129280 && args.topk == 1024 &&
+        (!large || (!args.sorted_value && (args.batch_size == 512 || args.batch_size == 1024))) &&
+        policy.can_fit_static_smem(sizeof(pivot::StreamingRetryStorage));
+    // Retry must decode mask words with the same tile width as the collector.
+    // Keep the small-batch pivot, finish and retry grouping for compact tiles.
+    auto launch = [&]<bool LARGE, bool COMPACT = false>() {
         constexpr int vectors = 8;
-        constexpr int scan_threads = LARGE ? 32 : pivot::THREADS;
+        constexpr int scan_threads = (LARGE || COMPACT) ? 32 : pivot::THREADS;
         constexpr int tile = scan_threads * vectors * 4;
         constexpr uint32_t rows_per_retry = LARGE ? 16 : 1;
-        sequence.add(pivot::estimate_pivot<LARGE>, args.batch_size, pivot::THREADS, 0, args);
+        if constexpr (!LARGE) {
+            if (stratified_pivot && out_index_bytes == 4) {
+                sequence.add(pivot::estimate_pivot_stratified, args.batch_size,
+                             pivot::THREADS, 0, args);
+            } else if (ordered_draft_pivot && out_index_bytes == 4) {
+                // The stratified pivot above covers unordered Draft and Verify.
+                sequence.add(pivot::estimate_pivot<false, 54>, args.batch_size,
+                             pivot::THREADS, 0, args);
+            } else {
+                sequence.add(pivot::estimate_pivot<false>, args.batch_size, pivot::THREADS, 0, args);
+            }
+        } else {
+            sequence.add(pivot::estimate_pivot<true>, args.batch_size, pivot::THREADS, 0, args);
+        }
         dim3 tiles((args.vocab_size + tile - 1) / tile, args.batch_size);
-        sequence.add(pivot::collect_tiles<vectors, scan_threads>, tiles, scan_threads, 0, args, mask_stride);
-        sequence.add(pivot::finish_pivot_candidates, args.batch_size, pivot::FINISH_THREADS, 0,
-                     args, (uint32_t(LARGE) << 8) | out_index_bytes);
+        sequence.add(pivot::collect_tiles<vectors, scan_threads, COMPACT>, tiles, scan_threads, 0, args, mask_stride);
+        if (args.sorted_value) {
+            sequence.add(pivot::finish_pivot_candidates<false>, args.batch_size, pivot::FINISH_THREADS, 0,
+                         args, (uint32_t(LARGE) << 8) | out_index_bytes);
+        } else {
+            sequence.add(pivot::finish_pivot_candidates<true>, args.batch_size, pivot::FINISH_THREADS, 0,
+                         args, (uint32_t(LARGE) << 8) | out_index_bytes);
+        }
+        if (stream_full_row) {
+            sequence.add(pivot::retry_rows<1, scan_threads, true>, args.batch_size, 512, 0, args, packed_stride);
+            return;
+        }
         const uint32_t retry_groups = (args.batch_size + rows_per_retry - 1) / rows_per_retry;
         sequence.add(pivot::retry_rows<rows_per_retry, scan_threads>, retry_groups, 512, 0,
                      args, packed_stride);
     };
     if (large) launch.template operator()<true>();
+    else if (stratified_pivot && out_index_bytes == 4 && args.batch_size == 256) launch.template operator()<false, true>();
     else launch.template operator()<false>();
 }
 

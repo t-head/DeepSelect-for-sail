@@ -472,7 +472,7 @@ ExecutionPlan select_execution_plan(const TopkSelectArgs& args, const ArchPolicy
         result.primary.workspace_words = sampler.workspace_words;
         auto sampler_args = args;
         sampler_args.ppu_split_count = 1;
-        plan_sampler_kernels<Index>(result.primary, sampler, sampler_args);
+        plan_sampler_kernels<Index>(result.primary, sampler, sampler_args, policy);
         if (sampler.workspace_words) {
             auto& fallback = result.oom.emplace();
             if (!plan_public_row_ctas<Index>(fallback, sampler_args, policy))
