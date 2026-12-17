@@ -78,6 +78,18 @@ def build_cases(quick=False, dtype=torch.bfloat16):
 
     add("short-nan", 3, 511, 512, distribution="negative-nan", quick=True)
 
+    if dtype == torch.float32:
+        for distribution in ("normal", "signed-zeros-infs", "positive-subnormals",
+                             "negative-subnormals", "negative-nan"):
+            add("verify-collector-" + distribution, 256, 129280, 1024, variant=4,
+                distribution=distribution, offset=True, quick=distribution == "normal")
+
+    if dtype == torch.float32:
+        for batch in (64, 256):
+            add("vocab-pivot-k1024", batch, 129280, 1024, variant=4, quick=True)
+            add("vocab-pivot-k1024-ties", batch, 129280, 1024, variant=4,
+                distribution="zeros", offset=True, quick=True)
+
     for width in (8193, 16385):
         for variant in range(8):
             add("output-options", 3, width, 1024, variant=variant,
@@ -193,6 +205,18 @@ def build_cases(quick=False, dtype=torch.bfloat16):
         limit = 16 * units // 39
         add("cooperative-boundary", limit + 1, 524288, 1024, end=True)
         add("cooperative-oom", limit, 524288, 1024, end=True, kind="oom")
+    if dtype == torch.float32:
+        for batch in (64, 256, 512, 1024):
+            add("sampler-retry", batch, 129280, 1024, variant=4, offset=True,
+                kind="sampler-retry", quick=batch < 512)
+        for batch, width, k in ((64, 129280, 1024), (256, 129280, 1024), (64, 65792, 512)):
+            for variant in (4, 6):
+                for distribution in ("normal", "zeros"):
+                    add(f"sampler-finish-{distribution}", batch, width, k, variant=variant,
+                        distribution=distribution, offset=True, kind="sampler-finish", quick=True)
+        for batch in (64, 256):
+            for kind in ("sampler-finish-equal-survivors", "sampler-finish-adjacent"):
+                add(kind, batch, 129280, 1024, variant=4, offset=True, kind=kind, quick=True)
 
     return [case for case in cases if case.quick] if quick else cases
 
@@ -270,6 +294,76 @@ def check_preallocated_reuse(p):
             raise AssertionError("return_value=False returned values")
 
 
+def sampler_retry_case(p):
+    data = generate_testcase(p)
+    scores = data.input
+    width, k = p.vocab_size, p.topk
+    if p.batch_size < 512:
+        # Match sampler_column<4096> for row zero. The unsampled scores
+        # remain above a low pivot; only 256 scores can reach the high one.
+        columns = []
+        for slot in range(4096):
+            stratum = slot // 8
+            first = ((stratum * width // 512) + 3) & ~3
+            last = (stratum + 1) * width // 512
+            count = (last - first - 8) // 4 + 1
+            key = ((stratum ^ (stratum >> 16)) * 0x7FEB352D) & 0xFFFFFFFF
+            key = ((key ^ (key >> 15)) * 0x846CA68B) & 0xFFFFFFFF
+            key ^= key >> 16
+            columns.append(first + 4 * ((key * count) >> 32) + slot % 8)
+        columns = torch.tensor(columns, device=scores.device)
+        scores.clamp_(-9, 9)
+
+        def set_input(step):
+            scores[0, columns] = -10
+            if step % 2:
+                scores[0, columns[:256]] = 10
+    else:
+        # Force the large-batch midpoint pivot above the exact cutoff,
+        # then move the tied rows between invocations.
+        sampled = []
+        for span in range(2):
+            start = ((span * width + width // 2) // 32) & ~3
+            sampled.extend(range(start, start + 256))
+        first = k - len(sampled) - 1
+        scores.fill_(-10)
+        scores[:, sampled] = 10
+        scores[:, :first] = 7
+        scores[:, first] = 5
+
+        def set_input(step):
+            scores[:, first + 1] = -10
+            scores[step % 2::2, first + 1] = 5
+
+    set_input(0)
+    return data, set_input
+
+
+def sampler_finish_input(case, data, step):
+    scores = data.input
+    if case.kind == "sampler-finish":
+        if step == 0:
+            scores.mul_(32).round_()
+        elif case.param.distribution == "normal":
+            scores.normal_().mul_(4 if step == 2 else 32).round_()
+        else:
+            scores.neg_()
+        return
+
+    # The 1,152-column span covers at most 10 of the 1,024 jittered
+    # strata (80 samples), below the rank-88 cutoff even before lane maxima.
+    # The pivot is zero, with K < greater < finish capacity and no retry.
+    count = 1152
+    begin = 0 if step % 2 == 0 else scores.size(1) - count
+    scores.zero_()
+    survivors = scores[:, begin:begin + count].view(torch.int32)
+    survivors.fill_(0x3F800000)
+    if case.kind == "sampler-finish-adjacent":
+        # The input straddles the cutoff at adjacent positive FP32 values.
+        # Alternate which columns have the higher key on replay.
+        survivors[:, step % 2::2] += 1
+
+
 @torch.inference_mode()
 def run_case(case):
     p = case.param
@@ -283,8 +377,15 @@ def run_case(case):
     elif case.kind == "compact":
         t = compact_case(p)
         check_result(p, t, call_topk(p, t))
+    elif case.kind == "sampler-retry":
+        data, set_input = sampler_retry_case(p)
+        for step in range(2):
+            set_input(step)
+            check_result(p, data, call_topk(p, data))
     else:
         t = length_case(p) if case.kind == "lengths" else generate_testcase(p)
+        if case.kind.startswith("sampler-finish"):
+            sampler_finish_input(case, t, 0)
         check_result(p, t, call_topk(p, t))
 
 
@@ -292,26 +393,53 @@ def run_case(case):
 def run_stream_checks(dtype):
     device_module = torch.get_device_module(torch.accelerator.current_accelerator())
     stream = device_module.Stream()
-    for return_value in (False, True):
-        p = TestParam(128, 16384, 512, 290, dtype=dtype,
-                      return_value=return_value, enable_end_position=True,
-                      enable_output_idx_offset=True)
+    cases = [
+        Case(f"stream/rv{int(return_value)}", TestParam(
+            128, 16384, 512, 290, dtype=dtype, return_value=return_value,
+            enable_end_position=True, enable_output_idx_offset=True))
+        for return_value in (False, True)
+    ]
+    if dtype == torch.float32:
+        is_m890 = "890" in device_module.get_device_name()
+        cases.extend(case for case in build_cases(dtype=dtype)
+                     if case.kind == "sampler-retry"
+                     and (case.param.batch_size < 512 or (is_m890 and not case.param.sorted_value)))
+        cases.extend(case for case in build_cases(quick=True, dtype=dtype)
+                     if case.kind.startswith("sampler-finish"))
+    for case in cases:
+        p = case.param
+        output = set_input = None
         with device_module.stream(stream):
-            data = generate_testcase(p)
-            result = call_topk(p, data)
+            if case.kind == "sampler-retry":
+                data, set_input = sampler_retry_case(p)
+            else:
+                data = generate_testcase(p)
+            if case.kind == "sampler-retry" or case.kind.startswith("sampler-finish"):
+                output = torch.full((p.batch_size, 3, p.topk), -1, dtype=p.out_idx_dtype)
+            if case.kind.startswith("sampler-finish"):
+                sampler_finish_input(case, data, 0)
+            result = call_topk(p, data, None if output is None else output[:, 1])
         stream.synchronize()
         check_result(p, data, result)
 
         graph = device_module.CUDAGraph()
         with device_module.graph(graph, stream=stream):
             result = call_topk(p, data, result[1])
-        for _ in range(2):
+        for replay in range(2):
             with device_module.stream(stream):
-                data.input.neg_()
+                if set_input is not None:
+                    set_input(replay + 1)
+                elif case.kind.startswith("sampler-finish"):
+                    sampler_finish_input(case, data, replay + 1)
+                else:
+                    data.input.neg_()
                 graph.replay()
             stream.synchronize()
             check_result(p, data, result)
-        print(f"PASS: non-default stream and graph replay dtype={dtype} return_value={return_value}", flush=True)
+            if output is not None:
+                assert result[1].data_ptr() == output[:, 1].data_ptr(), "strided output not reused"
+                assert (output[:, ::2] == -1).all(), "strided output padding changed"
+        print(f"PASS: non-default stream and graph replay {case.name}", flush=True)
     return 0
 
 
