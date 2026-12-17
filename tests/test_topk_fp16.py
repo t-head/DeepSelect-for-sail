@@ -140,11 +140,8 @@ def test_topk_fp16_adversarial_and_edges():
     # Negative zero (-0.0) ranks strictly below positive zero (+0.0); ties break by smaller block ID.
     # Includes 65536 blocks where id=65535 has a zero packed inverse-ID field, plus an all -0.0 row.
     for blocks in (128, 768, 4096, 65536):
-        bits = torch.where(
-            (torch.arange(blocks, device=device) % 2) == 0,
-            torch.tensor(0x8000, dtype=torch.uint16, device=device),
-            torch.tensor(0x0000, dtype=torch.uint16, device=device),
-        )
+        bits = torch.zeros(blocks, dtype=torch.uint16, device=device)
+        bits[::2] = 0x8000
         scores = bits.view(torch.float16).unsqueeze(0).repeat(4, 1).contiguous()
         scores[1] = torch.tensor(0x8000, dtype=torch.uint16, device=device).view(torch.float16)
         _check_case(scores, 32, force_begin=1, force_end=2, out_3d=(blocks != 65536))
@@ -263,11 +260,8 @@ def test_topk_fp16_nan_and_subnormal_cutoffs():
     ):
         bits = torch.full((rows, blocks), 0x8004, dtype=torch.uint16, device=device)
         # Row 0: positive subnormals (0x0003, 0x0002, 0x0001) at the cutoff above +0.0 / -0.0.
-        bits[0] = torch.where(
-            (torch.arange(blocks, device=device) % 2) == 0,
-            torch.tensor(0x0000, dtype=torch.uint16, device=device),
-            torch.tensor(0x8000, dtype=torch.uint16, device=device),
-        )
+        bits[0].fill_(0x8000)
+        bits[0, ::2] = 0x0000
         stride0 = max(1, blocks // (k * 2))
         bits[0, 5 : 5 + (k // 2) * stride0 : stride0] = 0x0002
         bits[0, 7 : 7 + (k // 2 + 12) * stride0 : stride0] = 0x0001
