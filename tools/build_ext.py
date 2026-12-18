@@ -4,6 +4,28 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
+def ppu_arch_flags(value):
+    supported = ("ppu_10", "ppu_15")
+    if not value.strip():
+        requested = set(supported)
+    else:
+        requested = {arch.strip() for arch in value.split(";")}
+        if not requested.issubset(supported):
+            raise ValueError(
+                f"Invalid PYTORCH_SAIL_ARCH={value!r}; use ppu_10, ppu_15, "
+                "or ppu_10;ppu_15"
+            )
+    return [f"-arch={arch}" for arch in supported if arch in requested]
+
+
+def ppu_wheel_version(version, arch_flags):
+    if len(arch_flags) != 1:
+        return version
+    arch = arch_flags[0].removeprefix("-arch=").replace("_", "")
+    separator = "." if "+" in version else "+"
+    return f"{version}{separator}arch.{arch}"
+
+
 def device_build_ext(base, compiler, arch_flags, includes, sources):
     class DeviceBuild(base):
         def build_extensions(self):

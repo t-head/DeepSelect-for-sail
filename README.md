@@ -13,7 +13,7 @@ Build directly from the repository root without external submodules.
 
 ## Build and install
 
-With the PPU SDK and PPU PyTorch installed, the build produces one wheel for both Zhenwu 810E and Zhenwu M890. It also works on a build host without a PPU. The example below uses Python 3.12 and PyTorch 2.13.
+With the PPU SDK and PPU PyTorch installed, the build produces one wheel for both Zhenwu 810E and Zhenwu M890 by default. It also works on a build host without a PPU. The example below uses Python 3.12 and PyTorch 2.13.
 
 ```bash
 export PPU_SDK=/usr/local/PPU_SDK
@@ -21,6 +21,10 @@ source "$PPU_SDK/envsetup.sh"
 MAX_JOBS=4 python3 -m pip wheel --no-deps --no-build-isolation . -w dist
 python3 -m pip install --force-reinstall --no-deps dist/deep_select-1.0.0-*.whl
 ```
+
+Set `PYTORCH_SAIL_ARCH=ppu_15` for M890 only, `ppu_10` for 810E only, or
+`'ppu_10;ppu_15'` for both. Single-architecture wheels carry `+arch.ppu15` or
+`+arch.ppu10` in the wheel version.
 
 The SDK's `hgcc` compiler builds the BF16 and FP32 device code. BF16 builds enable `--no-simt` by default. Set `DEEP_SELECT_PPU_NO_SIMT=0` to disable it. FP32 builds compile `indexer/indexer.cu` twice with separate register and histogram options, and compile `sampler/sampler.cu` and `topk_select_public.cu` once each. After reinstalling a wheel with the same version, restart any worker that has loaded the extension.
 

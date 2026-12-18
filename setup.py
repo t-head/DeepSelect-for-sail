@@ -9,6 +9,8 @@ from setuptools import setup
 
 ROOT = Path(__file__).resolve().parent
 CSRC = ROOT / "csrc"
+BUILD_TOOLS = run_path(str(ROOT / "tools/build_ext.py"))
+ARCH_FLAGS = BUILD_TOOLS["ppu_arch_flags"](os.environ.get("PYTORCH_SAIL_ARCH", ""))
 
 
 def build_options():
@@ -60,15 +62,16 @@ def build_options():
     objects = [(src, ".o", device_flags) for src in bf16] + [
         ("csrc/ppu_kernels/v3_fp16/topk_fp16.cu", ".o", device_flags),
     ] + fp32
-    arch_flags = ["-arch=ppu_10", "-arch=ppu_15"]
-    build_ext = run_path(str(ROOT / "tools/build_ext.py"))["device_build_ext"](
-        BuildExtension, compiler, arch_flags, includes, objects)
+    build_ext = BUILD_TOOLS["device_build_ext"](
+        BuildExtension, compiler, ARCH_FLAGS, includes, objects)
     return {"ext_modules": [ext], "cmdclass": {"build_ext": build_ext}}
 
 
 setup(
     name="deep_select",
-    version=run_path(str(ROOT / "deep_select/__version__.py"))["__version__"],
+    version=BUILD_TOOLS["ppu_wheel_version"](
+        run_path(str(ROOT / "deep_select/__version__.py"))["__version__"], ARCH_FLAGS
+    ),
     description="DeepSelect BF16 and FP32 TopK for Zhenwu 810E and Zhenwu M890",
     long_description=(ROOT / "README.md").read_text(encoding="utf-8"),
     long_description_content_type="text/markdown",
