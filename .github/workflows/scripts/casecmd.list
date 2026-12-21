@@ -1,0 +1,12 @@
+# DeepSelect PR unit-test commands
+# Each non-empty, non-comment line is executed as a shell command from the
+# directory given to the runner's --build-dir. tests/ is copied there as ds_tests/
+# so the tests import the installed wheel instead of the uncompiled deep_select/
+# package in the source tree.
+
+python ./ds_tests/test_paged.py
+python ./ds_tests/test_ppu.py --quick
+python ./ds_tests/test_ppu.py --quick --dtype fp32
+python ./ds_tests/test_ppu.py --stream-only
+python ./ds_tests/test_ppu.py --dtype fp32 --stream-only
+python ./ds_tests/test_topk_fp16.py
