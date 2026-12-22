@@ -1163,37 +1163,19 @@ __device__ void write_unsorted_topk(TopkSelectArgs args, const Row* state, uint3
             hi = max(hi, key);
         }
     }
-    lo = __reduce_min_sync(0xffffffffu, lo);
-    hi = __reduce_max_sync(0xffffffffu, hi);
-    if (lane == 0) {
-        scratch.minima[warp] = lo;
-        scratch.maxima[warp] = hi;
-    }
-    __syncthreads();
-    lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? scratch.minima[lane] : UINT32_MAX);
-    hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? scratch.maxima[lane] : 0u);
-
-    uint32_t accepted = 0, remaining = args.topk, population = count;
-    if (lo != hi) {
-        transpose_radix_keys(planes);
-        select_digit<30, WARPS, false, false, true, false>(
-            planes, scratch, 31 - __clz(lo ^ hi), warp, lane, candidates,
-            accepted, remaining, population, nullptr, 0);
-    }
-    const auto prefix = topk_select_common::block_prefix(
-        scratch.counts[0], (__popc(accepted) << 16) | __popc(candidates));
-    const uint32_t prior_ties = min(remaining, prefix.exclusive & 0xffffu);
-    const uint32_t extra = min(remaining - prior_ties, uint32_t(__popc(candidates)));
-    for (uint32_t i = 0; i < extra; ++i) {
-        accepted |= candidates & (0u - candidates);
-        candidates &= candidates - 1;
-    }
-    uint32_t dest = (prefix.exclusive >> 16) + prior_ties;
-    while (accepted) {
-        const uint32_t item = __ffs(accepted) - 1;
+    SelectedMask selected = select_topk_bitplane<WARPS>(
+        planes, scratch, candidates, count, args.topk, lo, hi, warp, lane);
+    const uint32_t row = blockIdx.x;
+    const int64_t offset = args.output_idx_offset ? int64_t(args.output_idx_offset[row]) : 0;
+    auto* values = static_cast<uint32_t*>(args.output_value) + uint64_t(row) * args.stride_output_value_batch;
+    auto* indices = static_cast<uint8_t*>(args.output_index) +
+                    uint64_t(row) * args.stride_output_index_batch * out_index_bytes;
+    while (selected.mask) {
+        const uint32_t item = __ffs(selected.mask) - 1;
         const uint64_t pair = pairs[item * FINISH_THREADS + thread];
-        write_value_index_dyn(args, blockIdx.x, dest++, uint32_t(pair), uint32_t(pair >> 32), out_index_bytes);
-        accepted &= accepted - 1;
+        sampler::write_value_index_ptr(
+            indices, values, selected.offset++, uint32_t(pair), uint32_t(pair >> 32), offset, out_index_bytes);
+        selected.mask &= selected.mask - 1;
     }
 }
 
