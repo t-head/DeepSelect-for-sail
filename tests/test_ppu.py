@@ -194,6 +194,19 @@ def build_cases(quick=False, dtype=torch.bfloat16):
         add("cooperative-boundary", limit + 1, 524288, 1024, end=True)
         add("cooperative-oom", limit, 524288, 1024, end=True, kind="oom")
 
+    if dtype == torch.float32:
+        for batch, width, k, variant, distribution in (
+            (32, 129280, 1024, 4, "normal"),
+            (32, 129280, 1024, 4, "quantized-normal"),
+            (32, 129280, 1024, 4, "sparse-ones"),
+            (32, 129280, 1024, 4, "negative-subnormals"),
+            (32, 129280, 1024, 6, "zeros"),
+            (32, 65792, 512, 6, "signed-zeros-infs"),
+        ):
+            add("full-row-wide", batch, width, k, variant=variant,
+                distribution=distribution, offset=True,
+                quick=distribution in ("normal", "quantized-normal", "sparse-ones", "negative-subnormals"))
+
     return [case for case in cases if case.quick] if quick else cases
 
 
@@ -292,10 +305,20 @@ def run_case(case):
 def run_stream_checks(dtype):
     device_module = torch.get_device_module(torch.accelerator.current_accelerator())
     stream = device_module.Stream()
-    for return_value in (False, True):
-        p = TestParam(128, 16384, 512, 290, dtype=dtype,
-                      return_value=return_value, enable_end_position=True,
-                      enable_output_idx_offset=True)
+    params = [
+        TestParam(128, 16384, 512, 290, dtype=dtype,
+                  return_value=return_value, enable_end_position=True,
+                  enable_output_idx_offset=True)
+        for return_value in (False, True)
+    ]
+    if dtype == torch.float32:
+        params.extend(
+            TestParam(32, 129280, 1024, 291 + int(sorted_value), dtype=dtype,
+                      return_value=True, enable_output_idx_offset=True,
+                      sorted_value=sorted_value)
+            for sorted_value in (False, True)
+        )
+    for p in params:
         with device_module.stream(stream):
             data = generate_testcase(p)
             result = call_topk(p, data)
@@ -311,7 +334,9 @@ def run_stream_checks(dtype):
                 graph.replay()
             stream.synchronize()
             check_result(p, data, result)
-        print(f"PASS: non-default stream and graph replay dtype={dtype} return_value={return_value}", flush=True)
+        print(f"PASS: non-default stream and graph replay dtype={dtype} "
+              f"b={p.batch_size} n={p.vocab_size} k={p.topk} "
+              f"return_value={p.return_value} sorted_value={p.sorted_value}", flush=True)
     return 0
 
 

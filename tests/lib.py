@@ -35,6 +35,12 @@ def fill_scores(x, distribution, seed):
     if distribution == "normal":
         x.copy_(torch.randn_like(x))
         return
+    if distribution == "quantized-normal":
+        x.copy_(torch.randn_like(x).mul_(16).round_())
+        return
+    if distribution == "sparse-ones":
+        x.copy_((torch.rand_like(x) < 0.01).to(x.dtype))
+        return
     mantissa_bits, bits_dtype = (23, torch.int32) if x.dtype == torch.float32 else (7, torch.int16)
     sign, inf, norm = 1 << (mantissa_bits + 8), 0xFF << mantissa_bits, 1 << mantissa_bits
     ranges = {"zeros": (0, 1), "positive-subnormals": (1, norm), "negative-subnormals": (sign + 1, sign + norm)}

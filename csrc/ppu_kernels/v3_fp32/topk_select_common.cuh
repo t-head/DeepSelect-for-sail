@@ -2,6 +2,7 @@
 
 #include "structs.h"
 #include "ppu_kernels/bit_utils.cuh"
+#include "ppu_kernels/utils.cuh"
 
 namespace topk_select_fp32 {
 
@@ -164,6 +165,24 @@ struct RowShared {
     uint2 paired_counts[!PIPELINE && WARPS >= 24 ? WARPS : 1];
 };
 
+template<uint32_t WARPS, bool PIPELINE>
+__device__ __forceinline__ uint2 reduce_key_bounds(
+    RowShared<WARPS, PIPELINE>& scratch, uint32_t lo, uint32_t hi,
+    uint32_t warp, uint32_t lane) {
+    lo = __reduce_min_sync(0xffffffffu, lo);
+    hi = __reduce_max_sync(0xffffffffu, hi);
+    if constexpr (WARPS > 1) {
+        if (lane == 0) {
+            scratch.minima[warp] = lo;
+            scratch.maxima[warp] = hi;
+        }
+        __syncthreads();
+        lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? scratch.minima[lane] : 0xffffffffu);
+        hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? scratch.maxima[lane] : 0u);
+    }
+    return {lo, hi};
+}
+
 template<typename Mask>
 __device__ __forceinline__ uint32_t rank_mask_count(Mask bits) {
     if constexpr (sizeof(Mask) == 8) return __popcll(bits);
@@ -261,23 +280,53 @@ __device__ __forceinline__ void select_digit(
                     lo = min(lo, key);
                     hi = max(hi, key);
                 }
-                lo = __reduce_min_sync(0xffffffffu, lo);
-                hi = __reduce_max_sync(0xffffffffu, hi);
-                if (lane == 0) {
-                    smem.minima[warp] = lo;
-                    smem.maxima[warp] = hi;
-                }
-                __syncthreads();
-                lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? smem.minima[lane] : 0xffffffffu);
-                hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? smem.maxima[lane] : 0u);
-                if (lo == hi) return;
-                first_bit = 31 - __clz(lo ^ hi);
+                const uint2 bounds = reduce_key_bounds(smem, lo, hi, warp, lane);
+                if (bounds.x == bounds.y) return;
+                first_bit = 31 - __clz(bounds.x ^ bounds.y);
             }
         }
         if constexpr (BIT > 0)
             select_digit<BIT - 2, WARPS, FIXED_STEPS, PIPELINE, EARLY_FINISH, TINY_INTERVAL>(
                 planes, smem, first_bit, warp, lane, candidates, accepted, remaining, total_candidates, input, tail_key);
     }
+}
+
+struct SelectedMask {
+    uint32_t mask;
+    uint32_t offset;
+};
+
+template<bool SYNC_AFTER = true, size_t WARPS>
+__device__ __forceinline__ SelectedMask pack_selected_mask(
+    uint32_t (&warp_cnt)[WARPS], uint32_t accepted, uint32_t ties, uint32_t k) {
+    const auto prefix = topk_select_common::block_prefix<SYNC_AFTER>(
+        warp_cnt, (__popc(accepted) << 16) | __popc(ties));
+    const uint32_t budget = k - (prefix.total >> 16);
+    const uint32_t prior_ties = min(budget, prefix.exclusive & 0xffffu);
+    const uint32_t extra = min(budget - prior_ties, uint32_t(__popc(ties)));
+    for (uint32_t i = 0; i < extra; ++i) {
+        accepted |= ties & (0u - ties);
+        ties &= ties - 1;
+    }
+    return {accepted, (prefix.exclusive >> 16) + prior_ties};
+}
+
+template<uint32_t WARPS, bool SELECT_TRANSPOSE = false, bool BYTE_PERMUTE = false,
+         bool FIXED_STEPS = false, bool PIPELINE = false, bool SYNC_AFTER = true>
+__device__ __forceinline__ SelectedMask select_topk_bitplane(
+    uint32_t (&planes)[32], RowShared<WARPS, PIPELINE>& scratch,
+    uint32_t candidates, uint32_t count, uint32_t k,
+    uint32_t lo, uint32_t hi, uint32_t warp, uint32_t lane) {
+    const uint2 bounds = reduce_key_bounds(scratch, lo, hi, warp, lane);
+    uint32_t accepted = 0, remaining = k, population = count;
+    if (bounds.x != bounds.y) {
+        transpose_radix_keys<SELECT_TRANSPOSE, BYTE_PERMUTE>(planes);
+        select_digit<30, WARPS, FIXED_STEPS, PIPELINE, true, false>(
+            planes, scratch, 31 - __clz(bounds.x ^ bounds.y), warp, lane,
+            candidates, accepted, remaining, population, nullptr, 0);
+        if constexpr (PIPELINE && WARPS > 1) __syncthreads();
+    }
+    return pack_selected_mask<SYNC_AFTER>(scratch.counts[0], accepted, candidates, k);
 }
 
 }  // namespace topk_select_fp32

@@ -1146,15 +1146,9 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
         return;
     }
 
-    low = __reduce_min_sync(0xffffffffu, low);
-    high = __reduce_max_sync(0xffffffffu, high);
-    if (lane == 0) {
-        temporary.rank.minima[warp] = low;
-        temporary.rank.maxima[warp] = high;
-    }
-    __syncthreads();
-    low = __reduce_min_sync(0xffffffffu, lane < Warps ? temporary.rank.minima[lane] : 0xffffffffu);
-    high = __reduce_max_sync(0xffffffffu, lane < Warps ? temporary.rank.maxima[lane] : 0u);
+    const uint2 bounds = reduce_key_bounds(temporary.rank, low, high, warp, lane);
+    low = bounds.x;
+    high = bounds.y;
     if (count == width || low == high) {
         for (uint32_t i = thread; i < count; i += Threads) columns[i] = i;
     } else {
@@ -1189,18 +1183,10 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
                 ties |= uint32_t(valid && keys[item] == low) << item;
             }
         }
-        const auto prefix = block_prefix(temporary.rank.counts[0], (__popc(above) << 16) | __popc(ties));
-        const uint32_t budget = count - (prefix.total >> 16);
-        const uint32_t ties_before = min(budget, prefix.exclusive & 65535u);
-        uint32_t out = (prefix.exclusive >> 16) + ties_before;
-        const uint32_t take = min(uint32_t(__popc(ties)), budget - ties_before);
-        for (uint32_t i = 0; i < take; ++i) {
-            above |= ties & (0u - ties);
-            ties &= ties - 1;
-        }
-        while (above) {
-            columns[out++] = uint32_t(__ffs(above) - 1) * Threads + thread;
-            above &= above - 1;
+        SelectedMask selected = pack_selected_mask(temporary.rank.counts[0], above, ties, count);
+        while (selected.mask) {
+            columns[selected.offset++] = uint32_t(__ffs(selected.mask) - 1) * Threads + thread;
+            selected.mask &= selected.mask - 1;
         }
     }
     __syncthreads();
