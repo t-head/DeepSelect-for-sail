@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cub/block/block_radix_sort.cuh>
+#include "ppu_kernels/compat_cub.cuh"
 
 #include "ppu_kernels/common_parts.cuh"
 
@@ -67,7 +67,7 @@ public:
     static_assert(!FULL_ROW || CAPACITY == 16384);
     static_assert(MAX_TOPK == 512 || MAX_TOPK == 1024 || MAX_TOPK == 2048);
     static_assert(NUM_PACKED_VALUES > 0);
-    using BlockRadixSortT = cub::BlockRadixSort<uint32_t, NUM_THREADS, NUM_SORT_KEYS>;
+    using BlockRadixSortT = sail::cub::BlockRadixSort<uint32_t, NUM_THREADS, NUM_SORT_KEYS>;
 
     struct SharedMemoryPlan {
         union {

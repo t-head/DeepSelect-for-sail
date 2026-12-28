@@ -4,7 +4,7 @@
 #include "../topk_select_common.cuh"
 #include "ppu_kernels/utils.cuh"
 
-#include <cub/block/block_radix_sort.cuh>
+#include "ppu_kernels/compat_cub.cuh"
 #include <kerutils/device/device.cuh>
 #include <cassert>
 #include <climits>
@@ -550,7 +550,7 @@ __device__ TopMask<ScanItems>* top_bucket_masks(const TopkSelectArgs& args, uint
     return reinterpret_cast<TopMask<ScanItems>*>(base) + uint64_t(row) * stride;
 }
 
-using SampleSort = cub::BlockRadixSort<uint32_t, THREADS, ITEMS>;
+using SampleSort = sail::cub::BlockRadixSort<uint32_t, THREADS, ITEMS>;
 struct SampleStorage {
     SampleSort::TempStorage temp;
     uint32_t ordered[TILE];
@@ -705,7 +705,7 @@ static __global__ __launch_bounds__(THREADS) void partition_tiles(TopkSelectArgs
 }
 
 template<unsigned Capacity>
-using BucketSort = cub::BlockRadixSort<uint32_t, THREADS, Capacity / THREADS, uint32_t>;
+using BucketSort = sail::cub::BlockRadixSort<uint32_t, THREADS, Capacity / THREADS, uint32_t>;
 
 template<unsigned Capacity>
 __device__ void sort_bucket(const uint32_t* input, const uint32_t* columns, uint32_t count, uint32_t emit,
@@ -1100,7 +1100,7 @@ __device__ __forceinline__ bool needs_retry(const Row& state, uint32_t k) {
 constexpr int FINISH_THREADS = THREADS;
 
 template<int CAPACITY>
-using CandidateSort = cub::BlockRadixSort<uint32_t, FINISH_THREADS, CAPACITY / FINISH_THREADS, uint32_t>;
+using CandidateSort = sail::cub::BlockRadixSort<uint32_t, FINISH_THREADS, CAPACITY / FINISH_THREADS, uint32_t>;
 
 template<int CAPACITY>
 __device__ void write_sorted(TopkSelectArgs args, const Row* state, uint32_t count,
