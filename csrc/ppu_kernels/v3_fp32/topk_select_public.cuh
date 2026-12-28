@@ -3,7 +3,7 @@
 #include "topk_arch_traits.cuh"
 #include "topk_select_common.cuh"
 
-#include <cub/block/block_radix_sort.cuh>
+#include "ppu_kernels/compat_cub.cuh"
 #include <kerutils/device/device.cuh>
 #include <climits>
 #include <cstddef>
@@ -76,7 +76,7 @@ public:
     static constexpr uint32_t PERM_MUL_PRIME = 0xB559EB75u;
     static constexpr uint32_t NUM_RECONSTRUCT_BUCKETS = 256;
 
-    using BlockRadixSortT = cub::BlockRadixSort<uint32_t, NUM_THREADS,
+    using BlockRadixSortT = sail::cub::BlockRadixSort<uint32_t, NUM_THREADS,
         MAX_TOPK / NUM_THREADS, uint32_t, 4, true>;
     using BlockRadixSortTempStorageT = typename BlockRadixSortT::TempStorage;
 
@@ -1100,7 +1100,7 @@ __device__ __forceinline__ uint2 sort_short_tile_output(uint2 pair, uint32_t cou
 
 template<uint32_t Threads, uint32_t MaxK>
 union PublicShortTileScratch {
-    using Sort = cub::BlockRadixSort<uint32_t, Threads, MaxK / Threads, uint32_t, 4, true>;
+    using Sort = sail::cub::BlockRadixSort<uint32_t, Threads, MaxK / Threads, uint32_t, 4, true>;
     using SortScratch = std::conditional_t<Threads == 512 && MaxK == 512,
                                            uint2[MaxK], typename Sort::TempStorage>;
     RowShared<Threads / 32, false> rank;

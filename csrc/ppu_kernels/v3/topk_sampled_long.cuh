@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cooperative_groups.h>
+#include "ppu_kernels/compat_cg.cuh"
 
 #include "ppu_kernels/arch_traits.cuh"
 #include "topk_short.cuh"
@@ -1476,7 +1476,7 @@ template<typename Kernel>
 __launch_bounds__(Kernel::NUM_THREADS, 1)
 __global__ void topk_cooperative_kernel(__grid_constant__ const TopkSelectArgs args) {
     Kernel::filter_split_devfunc(args);
-    cooperative_groups::this_grid().sync();
+    sail::cooperative_groups::this_grid().sync();
     if (blockIdx.y == 0)
         Kernel::template topk_select_kernel_devfunc<true>(args);
 }

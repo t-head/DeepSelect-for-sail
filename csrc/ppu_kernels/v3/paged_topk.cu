@@ -1,4 +1,5 @@
 #include "topk_select.h"
+#include "ppu_kernels/compat_cg.cuh"
 #include "topk_sampled_long.cuh"
 
 namespace topk_select_bf16_normal {
@@ -304,7 +305,7 @@ __global__ void paged_cooperative_topk_kernel(__grid_constant__ const TopkSelect
     PagedSplit::filter_split_devfunc<true>(args);
     // Keep the first counts immutable while other splits publish their retry results.
     if (!threadIdx.x) meta[2] = meta[0] | (meta[1] << 31);
-    cooperative_groups::this_grid().sync();
+    sail::cooperative_groups::this_grid().sync();
     __shared__ uint32_t retry;
     const uint32_t n = get_row_end<true>(args, row);
     if (threadIdx.x < 32) {
@@ -324,7 +325,7 @@ __global__ void paged_cooperative_topk_kernel(__grid_constant__ const TopkSelect
     }
     __syncthreads();
     if (retry) PagedSplit::filter_split_devfunc<true>(args, retry);
-    cooperative_groups::this_grid().sync();
+    sail::cooperative_groups::this_grid().sync();
     if (!blockIdx.y) PagedSplit::template topk_select_kernel_devfunc<true>(
         args, row, nullptr, PageMap{pages + uint64_t(row) * stride, bits});
 }

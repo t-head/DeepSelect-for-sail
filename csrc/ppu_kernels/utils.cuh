@@ -75,16 +75,32 @@ __device__ __forceinline__ Prefix block_prefix(uint32_t (&warp_cnt)[NUM_WARPS], 
     return result;
 }
 
+#if defined(__HGGCCC_VER_MAJOR__) && defined(__HGGCCC_VER_MINOR__) && \
+    (__HGGCCC_VER_MAJOR__ > 2 || (__HGGCCC_VER_MAJOR__ == 2 && __HGGCCC_VER_MINOR__ >= 3))
+#define DEEPSELECT_USE_HGGC_PIPELINE_API 1
+#else
+#define DEEPSELECT_USE_HGGC_PIPELINE_API 0
+#endif
+
 template<size_t BYTES>
 __device__ __forceinline__ void copy_async(void* dst, const void* src) {
     static_assert(BYTES == 4 || BYTES == 16);
+#if DEEPSELECT_USE_HGGC_PIPELINE_API
+    __hggc_pipeline_memcpy_async(dst, src, BYTES);
+#else
     __pipeline_memcpy_async(dst, src, BYTES);
+#endif
 }
 
 __device__ __forceinline__ void arrive_copy(__mbarrier_t* bar) {
     // Native async arrival adds pending work; the ordinary lane arrival closes this phase.
+#if DEEPSELECT_USE_HGGC_PIPELINE_API
+    __hggc_pipeline_arrive_on(bar);
+    __hggc_mbarrier_arrive(bar);
+#else
     __pipeline_arrive_on(bar);
     __mbarrier_arrive(bar);
+#endif
 }
 
 __device__ __forceinline__ void wait_full(__mbarrier_t* bar, uint32_t phase) {
@@ -100,9 +116,15 @@ struct alignas(8) pipeline_bar_t {
     __mbarrier_t state;
 
     __device__ __forceinline__ void init(uint32_t count) {
+#if DEEPSELECT_USE_HGGC_PIPELINE_API
+        __hggc_mbarrier_init(&state, count);
+#else
         __mbarrier_init(&state, count);
+#endif
     }
 };
 static_assert(sizeof(pipeline_bar_t) == sizeof(__mbarrier_t));
+
+#undef DEEPSELECT_USE_HGGC_PIPELINE_API
 
 }

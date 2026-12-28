@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cub/block/block_radix_sort.cuh>
+#include "ppu_kernels/compat_cub.cuh"
 #include <algorithm>
 #include <type_traits>
 #include <cassert>
@@ -94,7 +94,7 @@ struct EpilogueRunner {
     static constexpr uint32_t NUM_THREADS = Config::num_threads;
     static constexpr uint32_t MAX_TOPK = Config::max_topk;
     static constexpr uint32_t NUM_VALUES_PER_LOAD_STORE = NUM_BYTES_PER_GMEM_STORE / sizeof(ValueT);
-    using BlockRadixSortT = cub::BlockRadixSort<uint32_t, NUM_THREADS, MAX_TOPK / NUM_THREADS, uint32_t, 4, true>;
+    using BlockRadixSortT = sail::cub::BlockRadixSort<uint32_t, NUM_THREADS, MAX_TOPK / NUM_THREADS, uint32_t, 4, true>;
     using BlockRadixSortTempStorageT = std::conditional_t<Config::sorted_value, typename BlockRadixSortT::TempStorage, char>;
 
     template<typename ValueBitsT>
@@ -1035,7 +1035,7 @@ public:
                 if (num_local_tail_elems % NUM_ELEMS_PER_SEG != 0 && i == num_local_tail_elems / NUM_ELEMS_PER_ROUND) {
                     uint32_t box_end = ku::ceil_div(num_local_tail_elems, (uint32_t)NUM_ELEMS_PER_SEG) * NUM_ELEMS_PER_SEG;
                     for (uint32_t e = num_local_tail_elems + threadIdx.x; e < box_end; e += NUM_THREADS) {
-                        init_buf[Base::sw_elem(e)] = __ushort_as_bfloat16(PLACEHOLDER);
+                        init_buf[Base::sw_elem(e)] = u16_to_bf16(PLACEHOLDER);
                     }
                     __syncthreads();
                 }

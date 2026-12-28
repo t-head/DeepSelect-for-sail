@@ -12,6 +12,14 @@ uint32_t bf16x2_to_u32(const ppu_bfloat162 &v) {
 }
 
 __device__ __forceinline__
+ppu_bfloat16 u16_to_bf16(uint16_t u) {
+    static_assert(sizeof(ppu_bfloat16) == sizeof(uint16_t));
+    ppu_bfloat16 v;
+    *reinterpret_cast<uint16_t *>(&v) = u;
+    return v;
+}
+
+__device__ __forceinline__
 ppu_bfloat162 u32_to_bf16x2(uint32_t u) {
     static_assert(sizeof(ppu_bfloat162) == sizeof(uint32_t));
     ppu_bfloat162 v;
