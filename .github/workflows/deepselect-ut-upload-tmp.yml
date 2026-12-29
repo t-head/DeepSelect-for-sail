@@ -1,0 +1,120 @@
+name: DeepSelect temporary wheel upload
+
+# Build a wheel, run the UT suite, then publish it to a temporary directory.
+# Publishing is gated on the suite and on an explicit dispatch input; a failed
+# run keeps the wheel as an artifact only.
+# Requires RELEASE_USERNAME / RELEASE_TOKEN secrets (TEMPLATE_TOKEN for private templates).
+on:
+  schedule:
+    # Staggered from the other nightlies to avoid competing for the same boards.
+    - cron: '40 11 * * *'
+  workflow_dispatch:
+    inputs:
+      matrix:
+        description: "JSON array of PPU runner board types"
+        required: false
+        type: string
+        default: '["ZW-M890P", "ZW-810E"]'
+      sail_image:
+        description: "Container image for the build/test pod. Empty uses the default image pinned in the test workflow."
+        required: false
+        type: string
+        default: ''
+      push:
+        description: "Whether to trigger the temporary wheel upload job"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deepselect-ut-upload-tmp-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build & Test
+    uses: ./.github/workflows/deepselect-ut-test-ppu.yml
+    with:
+      matrix: ${{ inputs.matrix || '["ZW-M890P", "ZW-810E"]' }}
+      sail_image: ${{ inputs.sail_image }}
+
+  merge:
+    name: Merge board wheel artifacts
+    needs: build-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      artifact_name: ${{ steps.artifact-name.outputs.artifact_name }}
+      repo: ${{ steps.source.outputs.repo }}
+      commit: ${{ steps.source.outputs.commit }}
+      branch: ${{ steps.source.outputs.branch }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - name: Set merged artifact name
+        id: artifact-name
+        shell: bash
+        run: |
+          echo "artifact_name=deepselect-wheels-${{ github.run_id }}-${{ github.run_attempt }}" >> "$GITHUB_OUTPUT"
+
+      - name: Merge wheel artifacts
+        uses: actions/upload-artifact/merge@v4
+        with:
+          name: ${{ steps.artifact-name.outputs.artifact_name }}
+          pattern: deepselect-wheel-${{ github.run_id }}-${{ github.run_attempt }}-*
+          compression-level: 0
+          delete-merged: false
+
+      - name: Resolve source metadata
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          branch=""
+          tag=""
+          if [ "$GITHUB_REF_TYPE" = "branch" ]; then
+            branch="$GITHUB_REF_NAME"
+          elif [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          {
+            echo "repo=$GITHUB_REPOSITORY"
+            echo "commit=$GITHUB_SHA"
+            echo "branch=$branch"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+  push:
+    name: Call temporary wheel upload template
+    needs: merge
+    # Gated on the workflow_dispatch `push` input; schedule runs leave it unset (skipped).
+    if: ${{ inputs.push == true }}
+    uses: t-head/ci-infra/.github/workflows/push-tmp-wheel.yml@main
+    with:
+      artifact_name: ${{ needs.merge.outputs.artifact_name }}
+      repo: ${{ needs.merge.outputs.repo }}
+      commit: ${{ needs.merge.outputs.commit }}
+      branch: ${{ needs.merge.outputs.branch }}
+      tag: ${{ needs.merge.outputs.tag }}
+      template_repository: t-head/ci-infra
+      template_ref: main
+    secrets:
+      release_username: ${{ secrets.RELEASE_USERNAME }}
+      release_token: ${{ secrets.RELEASE_TOKEN }}
+      template_token: ${{ secrets.TEMPLATE_TOKEN }}
+
+  result:
+    name: Show batch directory URL
+    needs: push
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Write to logs and job summary
+        shell: bash
+        env:
+          UPLOAD_URL: ${{ needs.push.outputs.upload_url }}
+        run: |
+          set -euo pipefail
+          printf 'Batch directory: %s\n' "$UPLOAD_URL" | tee -a "$GITHUB_STEP_SUMMARY"
