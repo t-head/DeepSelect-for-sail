@@ -40,7 +40,9 @@ inline bool use_fixed_medium_tile(const TopkSelectArgs& args, uint32_t num_multi
 }
 
 inline bool use_fixed_low_wave_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
-    return args.batch_size < num_multiprocessors && args.vocab_size > 6144 && args.vocab_size <= 8192;
+    return args.batch_size < num_multiprocessors &&
+           args.vocab_size > 4096u &&
+           args.vocab_size <= 8192;
 }
 
 inline bool use_fixed_wide_tile(const TopkSelectArgs& args, uint32_t num_multiprocessors) {
@@ -191,11 +193,7 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
     const uint32_t small_tile = args.batch_size < num_multiprocessors ? 4096u : 8192u;
     if (sizeof(Index) == 4 && index_only && aligned && args.end_ptr && args.topk == 2048 &&
         args.batch_size < 8u * num_multiprocessors && args.vocab_size > args.topk && args.vocab_size <= small_tile) {
-        if (args.batch_size >= num_multiprocessors)
-            return reg_plan(RegBitplaneMode::low_wave_narrow);
-        if (use_packed_small_k2048(args, num_multiprocessors))
-            return reg_plan(select_reg_bitplane_mode<Index>(args, num_multiprocessors));
-        return stream_plan(StreamExactMode::sglang_stream);
+        return reg_plan(RegBitplaneMode::low_wave_narrow);
     }
     const bool reusable_output = index_only || args.vocab_size <= 16384 ||
         (args.end_ptr && aligned && args.topk <= SGLANG_LOCAL_CAPACITY / 2) ||
@@ -206,7 +204,8 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
          (args.vocab_size > 4096 && args.vocab_size <= 6144) ||
          (args.vocab_size > 8192 && args.vocab_size <= 12288) ||
          (args.vocab_size > 16384 && args.vocab_size <= 24576));
-    const bool use_histogram = compact_rank && aligned && args.vocab_size <= 131072 &&
+    const uint32_t hist_max_vocab = policy.fp32.hist_max_vocab;
+    const bool use_histogram = compact_rank && aligned && args.vocab_size <= hist_max_vocab &&
         (low_occupancy_exact || args.vocab_size > 32768 ||
          (args.vocab_size > args.topk && args.batch_size >= 2 * num_multiprocessors) ||
          (args.vocab_size <= args.topk && args.batch_size >= 8 * num_multiprocessors));
@@ -294,16 +293,36 @@ inline LaunchPlan select_indexer_plan(const TopkSelectArgs& args, const ArchPoli
     // certified candidate workspace. Bound the new route to disjoint buffers.
     const bool use_midwidth_workspace = sizeof(Index) == 4 && index_only && aligned && args.end_ptr &&
         args.topk == 2048 && args.vocab_size >= 32768 && args.vocab_size < 65536 &&
-        args.batch_size > 0 && args.batch_size < 4u * num_multiprocessors && adaptive_layout;
-    if ((reusable_output && args.topk == 2048) || use_histogram) {
+        args.batch_size > 0 && args.batch_size < 4u * num_multiprocessors && adaptive_layout &&
+        !(args.batch_size >= num_multiprocessors && args.vocab_size <= 40960u);
+    const bool wide_k512_k1024_coop = policy.fp32.enable_wide_k512_k1024_indexer && sizeof(Index) == 4 &&
+        index_only && aligned && args.end_ptr && args.stride_input_batch % 4 == 0 &&
+        args.vocab_size > 131072u && args.vocab_size <= 262144u &&
+        (args.topk == 512 || args.topk == 1024) && args.batch_size >= 2u * num_multiprocessors;
+    if (wide_k512_k1024_coop) {
+        return {.backend = Backend::coop_wide, .num_splits = 1,
+                .workspace_words = int64_t(args.batch_size) * (SGLANG_WORKSPACE_WORDS + 1) + 2};
+    }
+    const bool wide_k1024_stream = policy.fp32.enable_wide_k512_k1024_indexer && sizeof(Index) == 4 &&
+        index_only && aligned && args.end_ptr && args.stride_input_batch % 4 == 0 &&
+        args.topk == 1024 && args.vocab_size > 16384u && args.vocab_size <= 131072u &&
+        args.batch_size >= 4u * num_multiprocessors;
+    if ((reusable_output && args.topk == 2048) || use_histogram || wide_k1024_stream) {
         if (!compact_rank) {
             // A fused row reserves two words per candidate. Amortize this
             // traffic over a longer scan once the grid exceeds sixteen CU waves.
             const bool fused_long_rows = sizeof(Index) == 4 &&
                 args.vocab_size >= (args.batch_size <= 16u * num_multiprocessors ? 6u : 10u) *
                                    SGLANG_SAMPLE_CAPACITY;
-            const bool stream_exact_band = !fused_long_rows && adaptive_layout &&
-                args.batch_size >= 8u * num_multiprocessors &&
+            const bool inc_mid_long_stream =
+                topk_increase(args) &&
+                sizeof(Index) == 4 && args.topk == 2048 &&
+                num_multiprocessors >= 64u &&
+                args.vocab_size >= 65536u && args.vocab_size < 12u * SGLANG_SAMPLE_CAPACITY &&
+                args.batch_size >= 4u * num_multiprocessors && args.batch_size < 8u * num_multiprocessors;
+            const bool stream_exact_band = (!fused_long_rows || inc_mid_long_stream) &&
+                adaptive_layout &&
+                (inc_mid_long_stream || args.batch_size >= 8u * num_multiprocessors) &&
                 args.vocab_size >= (sizeof(Index) == 4 && args.topk == 2048 ? 8193u : 32768u) &&
                 args.vocab_size < 131072;
             const bool split_sample_band = sizeof(Index) == 4 && index_only && adaptive_layout &&
@@ -423,11 +442,14 @@ bool is_indexer_request(const TopkSelectArgs& args, const ArchPolicy& policy) {
         const auto output = reinterpret_cast<uintptr_t>(args.output_index);
         const bool aligned_output = output % 16 == 0 && args.stride_output_index_batch % 4 == 0;
         const bool aligned_input = input % 16 == 0 && args.stride_input_batch % 4 == 0;
-        const bool k512_width = args.topk == 512 && args.vocab_size <= 131072;
+        const uint32_t k512_max_vocab = policy.fp32.k512_max_vocab;
+        const bool k512_width = args.topk == 512 && args.vocab_size <= k512_max_vocab;
         const bool k1024_width = args.topk == 1024 &&
             (args.vocab_size <= 16384 ||
              (args.vocab_size > 65536 && args.vocab_size <= 131072 &&
-              uint64_t(args.batch_size) * 2 >= policy.sched_units && args.batch_size < 2u * policy.sched_units));
+              uint64_t(args.batch_size) * 2 >= policy.sched_units && args.batch_size < 2u * policy.sched_units) ||
+             (policy.fp32.enable_wide_k512_k1024_indexer && args.vocab_size <= 262144u &&
+              args.batch_size >= 4u * policy.sched_units));
         const bool short_passthrough_ok = args.vocab_size <= args.topk &&
             (args.topk == 512 || args.topk == 1024 || args.topk == 2048) &&
             input % 4 == 0;

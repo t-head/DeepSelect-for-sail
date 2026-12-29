@@ -13,19 +13,24 @@ struct Histogram {
     __device__ unsigned& operator[](unsigned i) { return data[i]; }
 };
 template <uint32_t THREADS, unsigned BucketCount>
-struct StreamingRank {
+struct alignas(16) StreamingRank {
     static constexpr unsigned WARPS = THREADS / 32;
     unsigned hist[BucketCount], warps[WARPS], threshold, above, equal;
     unsigned pad[256];
 };
 template <uint32_t THREADS>
-struct Shared {
+struct alignas(16) Shared {
     static constexpr unsigned WARPS = THREADS / 32;
     Histogram hist;
     union { struct { unsigned keys[CAP], indices[CAP]; }; unsigned selected[2 * CAP]; };
     unsigned warps[WARPS], minimum[WARPS], threshold, above, equal, nan, write, count, eqwrite;
 };
 template <uint32_t THREADS> using StreamingHistogram = StreamingRank<THREADS, 4096>;
+template <uint32_t THREADS>
+struct alignas(16) IncreaseState {
+    Shared<THREADS> s;
+    alignas(16) unsigned gt_buf[2 * CAP];
+};
 
 template <uint32_t THREADS>
 union SplitWorkUnion {
@@ -40,7 +45,7 @@ template <uint32_t THREADS>
 constexpr size_t refine_smem = sizeof(SplitWorkUnion<THREADS>) +
     sizeof(unsigned) * (2 * (THREADS / 32) + 2 + RANK_GROUPS + 3);
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool DET_MODE = true>
 __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row = blockIdx.x);
 
 __device__ uint4 load4(const unsigned* x, unsigned i, unsigned len) {
@@ -51,10 +56,78 @@ __device__ uint4 load4(const unsigned* x, unsigned i, unsigned len) {
 
 // Monotone exponent/mantissa bins. Saturation is exact because an oversized
 // boundary bucket uses the FP32 refinement path, never truncation.
-__device__ __forceinline__ unsigned coarse(unsigned bits) {
+__device__ __forceinline__ unsigned coarse(unsigned bits, bool det = false) {
+    if (det && (bits & 0x7fffffffu) == 0u) bits = 0u;
     unsigned mag = bits & 0x7fffffffu;
     unsigned q = min(127u, unsigned(max(0, int(mag >> 19) - 1952)));
     return (q | 128u) ^ (unsigned(int(bits) >> 31) & 255u);
+}
+
+__device__ __forceinline__ unsigned stream_key_from_bits(unsigned bits, bool det) {
+    return det ? topk_select_fp32::canonical_key_from_bits(bits)
+               : topk_select_fp32::ordered_key_from_bits(bits);
+}
+
+template <uint32_t THREADS, typename Index, bool VOLATILE_READ = false>
+__device__ __forceinline__ void sort_selected_output_indices(
+    Index* out, unsigned count, int offset, Shared<THREADS>& s,
+    unsigned* scratch_buf1 = nullptr, unsigned max_bound = 0xffffffffu) {
+    if (count <= 1u) return;
+    const unsigned t = threadIdx.x;
+    __syncthreads();
+    if constexpr (THREADS >= 1024u) {
+        // Cold 1024-thread bucket-overflow kernel runs under LAUNCH_BOUNDS(1024, 2) (64-VGPR cap).
+        for (unsigned i = t; i < count; i += THREADS) {
+            Index raw;
+            if constexpr (VOLATILE_READ) {
+                raw = static_cast<const volatile Index*>(out)[i];
+            } else {
+                raw = out[i];
+            }
+            s.selected[i] = unsigned(int64_t(raw) - int64_t(offset));
+        }
+        __syncthreads();
+        topk_select_fp32::sort_indices_bitonic_smem<THREADS, 1u>(s.selected, count);
+        for (unsigned i = t; i < count; i += THREADS) {
+            out[i] = Index(int64_t(s.selected[i]) + int64_t(offset));
+        }
+        __syncthreads();
+        return;
+    }
+    const bool vec4_ok = (sizeof(Index) == 4u) && ((count & 3u) == 0u) &&
+                         ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (vec4_ok) {
+        const unsigned vecs = count >> 2;
+        auto* sel4 = reinterpret_cast<uint4*>(s.selected);
+        const uint32_t uoff = uint32_t(offset);
+        for (unsigned i = t; i < vecs; i += THREADS) {
+            uint4 v;
+            if constexpr (VOLATILE_READ) {
+                const volatile uint32_t* vp = reinterpret_cast<const volatile uint32_t*>(out) + (i << 2);
+                v = make_uint4(vp[0], vp[1], vp[2], vp[3]);
+            } else {
+                v = reinterpret_cast<const uint4*>(out)[i];
+            }
+            if (uoff != 0u) {
+                v.x -= uoff; v.y -= uoff; v.z -= uoff; v.w -= uoff;
+            }
+            sel4[i] = v;
+        }
+    } else {
+        for (unsigned i = t; i < count; i += THREADS) {
+            Index raw;
+            if constexpr (VOLATILE_READ) {
+                raw = static_cast<const volatile Index*>(out)[i];
+            } else {
+                raw = out[i];
+            }
+            s.selected[i] = unsigned(int64_t(raw) - int64_t(offset));
+        }
+    }
+    __syncthreads();
+    topk_select_fp32::sort_indices_bitonic_smem<THREADS>(s.selected, count);
+    topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(s.selected, count, out, offset);
+    __syncthreads();
 }
 
 __device__ uint2 coarse_bounds(unsigned b) {
@@ -105,8 +178,8 @@ __device__ __forceinline__ uint4 reserve_sample(unsigned* count, unsigned mask, 
 // All lanes have a valid vector in the main scan. Reserve one
 // shared histogram update for lanes contributing to the same coarse bin.
 __device__ __forceinline__ void count_coarse_vector(
-        unsigned (&hist)[BINS], unsigned bits, bool aggregate) {
-    const unsigned bin = coarse(bits);
+        unsigned (&hist)[BINS], unsigned bits, bool aggregate, bool det = false) {
+    const unsigned bin = coarse(bits, det);
     if (aggregate) {
         const unsigned b0 = __shfl_sync(0xffffffffu, bin, 0);
         if (__all_sync(0xffffffffu, bin == b0)) { if ((threadIdx.x & 31) == 0) atomicAdd(&hist[b0], 32u); }
@@ -147,7 +220,8 @@ __device__ uint2 stream_bounds(unsigned bin) {
 
 // Recovery histogram isolates exact +/-0.0f into singleton bins (span == 1)
 // so sparse-positive and zero-heavy rows finish without multi-pass refinement.
-__device__ __forceinline__ unsigned recover_bin(unsigned bits) {
+__device__ __forceinline__ unsigned recover_bin(unsigned bits, bool det = false) {
+    if (det && (bits & 0x7fffffffu) == 0u) bits = 0u;
     constexpr int FIRST = (127 - 16) * 64;
     const unsigned magnitude = bits & 0x7fffffffu;
     const unsigned digit = magnitude == 0u ? 0u :
@@ -230,6 +304,7 @@ __device__ __forceinline__ void collect_exact(TopkSelectArgs a, Shared<THREADS>&
     static_assert(!PRECOUNT_RANK || !FP);
     unsigned t = threadIdx.x;
     const unsigned lane = t & 31u;
+    const bool det = topk_increase(a);
     const auto precount = [&](unsigned key, bool valid) {
         const unsigned digit = valid && key >= bounds.x && key < bounds.y ? key >> 24 : BINS;
         const unsigned peers = __match_any_sync(0xffffffffu, digit);
@@ -246,7 +321,7 @@ __device__ __forceinline__ void collect_exact(TopkSelectArgs a, Shared<THREADS>&
         unsigned gm = 0, em = 0, keys[4];
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            if constexpr (!FP) keys[j] = ordered_key_from_bits(vals[j]);
+            if constexpr (!FP) keys[j] = stream_key_from_bits(vals[j], det);
             if constexpr (PRECOUNT_RANK) precount(keys[j], true);
             gm |= unsigned((FP ? __uint_as_float(vals[j]) >= high : keys[j] >= bounds.y)) << j;
             em |= unsigned((FP ? (__uint_as_float(vals[j]) >= low && __uint_as_float(vals[j]) < high) : (keys[j] >= bounds.x && keys[j] < bounds.y)) && buffered) << j;
@@ -255,7 +330,7 @@ __device__ __forceinline__ void collect_exact(TopkSelectArgs a, Shared<THREADS>&
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
             if ((gm >> j) & 1) out[pos.x++] = Index(start + j) + offset;
-            if ((em >> j) & 1) { s.keys[pos.y] = FP ? ordered_key_from_bits(vals[j]) : keys[j]; s.indices[pos.y++] = start + j; }
+            if ((em >> j) & 1) { s.keys[pos.y] = FP ? stream_key_from_bits(vals[j], det) : keys[j]; s.indices[pos.y++] = start + j; }
         }
     }
     if (base < len) {
@@ -265,7 +340,7 @@ __device__ __forceinline__ void collect_exact(TopkSelectArgs a, Shared<THREADS>&
         unsigned gm = 0, em = 0, keys[4];
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            if constexpr (!FP) keys[j] = ordered_key_from_bits(vals[j]);
+            if constexpr (!FP) keys[j] = stream_key_from_bits(vals[j], det);
             if constexpr (PRECOUNT_RANK) precount(keys[j], start + j < len);
             gm |= unsigned(start + j < len && (FP ? __uint_as_float(vals[j]) >= high : keys[j] >= bounds.y)) << j;
             em |= unsigned(start + j < len && (FP ? (__uint_as_float(vals[j]) >= low && __uint_as_float(vals[j]) < high) : (keys[j] >= bounds.x && keys[j] < bounds.y)) && buffered) << j;
@@ -274,13 +349,13 @@ __device__ __forceinline__ void collect_exact(TopkSelectArgs a, Shared<THREADS>&
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
             if ((gm >> j) & 1) out[pos.x++] = Index(start + j) + offset;
-            if ((em >> j) & 1) { s.keys[pos.y] = FP ? ordered_key_from_bits(vals[j]) : keys[j]; s.indices[pos.y++] = start + j; }
+            if ((em >> j) & 1) { s.keys[pos.y] = FP ? stream_key_from_bits(vals[j], det) : keys[j]; s.indices[pos.y++] = start + j; }
         }
     }
 }
 
-// All direct streaming rows satisfy the aligned index-only contract.
-template <uint32_t THREADS, typename Index, bool FP, bool WHOLE_RANK = false, bool PAIR_RESERVATION = false>
+// All direct streaming rows satisfy the aligned index-only contract (fast mode only).
+template <uint32_t THREADS, typename Index, bool FP>
 __device__ __forceinline__ void collect_paired_direct(Shared<THREADS>& s, const unsigned* scores,
                                                       Index* out, unsigned len, uint2 bounds,
                                                       int offset) {
@@ -292,35 +367,26 @@ __device__ __forceinline__ void collect_paired_direct(Shared<THREADS>& s, const 
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
             const bool valid = FULL || first + j < len;
-            if constexpr (!FP) keys[j] = ordered_key_from_bits(bits[j]);
+            if constexpr (!FP) keys[j] = stream_key_from_bits(bits[j], false);
             const bool higher = FP ? __uint_as_float(bits[j]) >= high : keys[j] >= bounds.y;
+            const bool in_range = FP ? __uint_as_float(bits[j]) >= low : keys[j] >= bounds.x;
             high_mask |= unsigned(valid && higher) << j;
-            if constexpr (!WHOLE_RANK) {
-                const bool in_range = FP ? __uint_as_float(bits[j]) >= low : keys[j] >= bounds.x;
-                boundary_mask |= unsigned(valid && in_range && !higher) << j;
-            }
+            boundary_mask |= unsigned(valid && in_range && !higher) << j;
         }
         return uint2{high_mask, boundary_mask};
     };
-    const auto append = [&](uint4 values, unsigned first, uint2 mask, uint2& pos) {
+    const auto collect = [&]<bool FULL>(uint4 values, unsigned first) {
+        const uint2 mask = masks.template operator()<FULL>(values, first);
+        uint2 pos = reserve_vector(&s.write, &s.count, mask.x, mask.y);
         const unsigned bits[4] = {values.x, values.y, values.z, values.w};
-        const unsigned high_mask = mask.x, boundary_mask = mask.y;
     #pragma unroll
         for (unsigned j = 0; j < 4; ++j) {
-            if ((high_mask >> j) & 1u) out[pos.x++] = Index(first + j) + offset;
-            if ((boundary_mask >> j) & 1u) {
-                s.keys[pos.y] = ordered_key_from_bits(bits[j]);
+            if ((mask.x >> j) & 1u) out[pos.x++] = Index(first + j) + offset;
+            if ((mask.y >> j) & 1u) {
+                s.keys[pos.y] = stream_key_from_bits(bits[j], false);
                 s.indices[pos.y++] = first + j;
             }
         }
-    };
-    const auto collect = [&]<bool FULL>(uint4 values, unsigned first) {
-        const uint2 mask = masks.template operator()<FULL>(values, first);
-        if constexpr (WHOLE_RANK) {
-            if (!__any_sync(0xffffffffu, mask.x)) return;
-        }
-        uint2 pos = reserve_vector(&s.write, &s.count, mask.x, mask.y);
-        append(values, first, mask, pos);
     };
     constexpr unsigned STRIDE = 4 * THREADS;
     const unsigned full = len / STRIDE * STRIDE;
@@ -330,35 +396,8 @@ __device__ __forceinline__ void collect_paired_direct(Shared<THREADS>& s, const 
         const unsigned first = base + stripe, second = first + STRIDE;
         const uint4 u = *reinterpret_cast<const uint4*>(scores + first);
         const uint4 v = *reinterpret_cast<const uint4*>(scores + second);
-        if constexpr (PAIR_RESERVATION) {
-            const uint2 first_mask = masks.template operator()<true>(u, first);
-            const uint2 second_mask = masks.template operator()<true>(v, second);
-            // A pair has at most 256 candidates per warp in either output band.
-            const unsigned total =
-                ((__popc(first_mask.x) + __popc(second_mask.x)) << 16) |
-                (__popc(first_mask.y) + __popc(second_mask.y));
-            if (!__any_sync(0xffffffffu, total)) continue;
-            const unsigned lane = threadIdx.x & 31u;
-            unsigned inclusive = total;
-        #pragma unroll
-            for (unsigned distance = 1; distance < 32; distance *= 2) {
-                const unsigned before = __shfl_up_sync(0xffffffffu, inclusive, distance);
-                if (lane >= distance) inclusive += before;
-            }
-            unsigned high_start = 0, boundary_start = 0;
-            if (lane == 31u) {
-                if (inclusive >> 16) high_start = atomicAdd(&s.write, inclusive >> 16);
-                if (inclusive & 0xffffu) boundary_start = atomicAdd(&s.count, inclusive & 0xffffu);
-            }
-            const unsigned exclusive = inclusive - total;
-            uint2 position{__shfl_sync(0xffffffffu, high_start, 31) + (exclusive >> 16),
-                          __shfl_sync(0xffffffffu, boundary_start, 31) + (exclusive & 0xffffu)};
-            append(u, first, first_mask, position);
-            append(v, second, second_mask, position);
-        } else {
-            collect.template operator()<true>(u, first);
-            collect.template operator()<true>(v, second);
-        }
+        collect.template operator()<true>(u, first);
+        collect.template operator()<true>(v, second);
     }
     if (base < full) {
         const unsigned first = base + stripe;
@@ -394,68 +433,118 @@ __device__ __forceinline__ void finish_small_rank_bucket(Index* out, int offset,
     }
 }
 
+template <uint32_t THREADS, typename Index, bool ALLOW_RB4 = (THREADS == 256u)>
+__device__ __forceinline__ bool sort_indices_cub_to_output(
+    void* smem_tmp, const uint32_t* src, uint32_t count,
+    Index* out, int offset, uint32_t max_bound = 0xffffffffu) {
+    if (count == 0u) return true;
+    if (count == 1u) {
+        if (threadIdx.x == 0u) out[0] = Index(int64_t(src[0]) + int64_t(offset));
+        return true;
+    }
+    if (!smem_tmp || count <= 64u || count > 2048u || max_bound > (1u << 24)) return false;
+    if constexpr (THREADS == 256u || THREADS == 512u || THREADS == 1024u) {
+        // Non-windowed direct bitmap sort when `smem_tmp` (4132 words = 16,528 B) is disjoint from `src`.
+        if (max_bound <= 131104u) {
+            const uintptr_t bm_lo = reinterpret_cast<uintptr_t>(smem_tmp);
+            const uintptr_t bm_hi = bm_lo + 4132u * sizeof(uint32_t);
+            const uintptr_t src_lo = reinterpret_cast<uintptr_t>(src);
+            const uintptr_t src_hi = src_lo + uint64_t(count) * sizeof(uint32_t);
+            if (src_hi <= bm_lo || bm_hi <= src_lo) {
+                auto* bm = reinterpret_cast<uint32_t*>(smem_tmp);
+                if (topk_select_fp32::bm_sort_unique_from_array<THREADS, Index, false>(
+                        bm, bm + 4100u, src, count, out, offset, max_bound)) {
+                    return true;
+                }
+            }
+        }
+    }
+    if constexpr (THREADS == 256u || THREADS == 512u) {
+        constexpr uint32_t RB = ALLOW_RB4 ? 4u : 3u;
+        const int end_bit = (max_bound <= 4096u) ? 12 :
+                            (max_bound <= 65536u) ? 16 :
+                            (max_bound <= 262144u) ? 18 :
+                            (max_bound <= 1048576u) ? 20 : 24;
+        const uint32_t tid = threadIdx.x;
+        const auto run_cap = [&](auto cap_tag) {
+            constexpr uint32_t CAP = decltype(cap_tag)::value;
+            constexpr uint32_t ITEMS = CAP / THREADS;
+            using Sorter = sail::cub::BlockRadixSort<uint32_t, THREADS, ITEMS, sail::cub::NullType, RB>;
+            uint32_t vals[ITEMS];
+            #pragma unroll
+            for (uint32_t j = 0u; j < ITEMS; ++j) {
+                const uint32_t idx = tid * ITEMS + j;
+                vals[j] = idx < count ? src[idx] : 0xffffffffu;
+            }
+            // Wait until every thread has copied `src` before `TempStorage` overwrites aliased SMEM.
+            __syncthreads();
+            auto& temp = *reinterpret_cast<typename Sorter::TempStorage*>(smem_tmp);
+            Sorter(temp).Sort(vals, 0, end_bit);
+            if constexpr (sizeof(Index) == 4u && ITEMS >= 4u && (ITEMS % 4u) == 0u) {
+                if (count == CAP && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+                    const uint32_t uoff = uint32_t(offset);
+                    #pragma unroll
+                    for (uint32_t g = 0u; g < ITEMS; g += 4u) {
+                        uint4 v{vals[g], vals[g + 1u], vals[g + 2u], vals[g + 3u]};
+                        if (uoff != 0u) { v.x += uoff; v.y += uoff; v.z += uoff; v.w += uoff; }
+                        *reinterpret_cast<uint4*>(out + tid * ITEMS + g) = v;
+                    }
+                    return;
+                }
+            }
+            #pragma unroll
+            for (uint32_t j = 0u; j < ITEMS; ++j) {
+                const uint32_t idx = tid * ITEMS + j;
+                if (idx < count) out[idx] = Index(int64_t(vals[j]) + int64_t(offset));
+            }
+        };
+        if (count <= 512u) run_cap(std::integral_constant<uint32_t, 512u>{});
+        else if (count <= 1024u) run_cap(std::integral_constant<uint32_t, 1024u>{});
+        else run_cap(std::integral_constant<uint32_t, 2048u>{});
+        return true;
+    }
+    return false;
+}
+
 template <uint32_t THREADS, typename Index, unsigned LIMIT, bool STAGED = false, bool INDEX_ONLY = false,
-         bool VOLATILE_READ = false, bool FULL_ROW = false, bool ALIASED_SHARED_COLUMNS = false>
-__device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsigned count,
-                          const uint2* pairs, unsigned row = blockIdx.x) {
+         bool VOLATILE_READ = false, bool ALIASED_SHARED_COLUMNS = false,
+         bool ALLOW_ORDER = true, bool DET_MODE = true, bool USE_R10_8_6 = false>
+__device__ bool sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsigned count,
+                          const uint2* pairs, unsigned row = blockIdx.x,
+                          unsigned* radix_buf1 = nullptr) {
     constexpr unsigned WARPS = THREADS / 32;
     unsigned t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    constexpr bool det = DET_MODE;
+    const bool sort_out = det && ALLOW_ORDER && a.stride_output_index_batch != 0;
     auto out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
     int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    unsigned keys[LIMIT / THREADS], indices[FULL_ROW ? 1 : LIMIT / THREADS];
+    unsigned keys[LIMIT / THREADS], indices[LIMIT / THREADS];
     unsigned lo=0xffffffffu, hi=0;
-    unsigned magnitude = 0;
-    constexpr bool VECTOR_COLUMN = FULL_ROW && THREADS == 512;
-    const auto column = [&](unsigned slot) {
-        if constexpr (VECTOR_COLUMN) return 4u * t + (slot & ~3u) * THREADS + (slot & 3u);
-        else return t + slot * THREADS;
-    };
-    uint4 words{};
 #pragma unroll
     for (unsigned j=0;j<LIMIT/THREADS;++j) {
-        const unsigned p = column(j);
+        const unsigned p = t + j * THREADS;
         uint2 entry{0,0};
         if (p<count) {
-            if constexpr (FULL_ROW) {
-                const auto* x = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-                unsigned bits;
-                if constexpr (VECTOR_COLUMN) {
-                    if ((j & 3u) == 0u)
-                        words = p + 3u < count && (reinterpret_cast<uintptr_t>(x) & 15u) == 0
-                            ? *reinterpret_cast<const uint4*>(x + p)
-                            : load4(x, p, count);
-                    const unsigned lanes[4] = {words.x, words.y, words.z, words.w};
-                    bits = lanes[j & 3u];
-                } else {
-                    bits = x[p];
-                }
-                magnitude = max(magnitude, bits & 0x7fffffffu);
-                entry.x = ordered_key_from_bits(bits);
-            } else if constexpr (INDEX_ONLY) {
+            if constexpr (INDEX_ONLY) {
                 const unsigned idx = reinterpret_cast<const volatile unsigned*>(pairs)[p];
                 const auto* x = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-                entry = uint2{ordered_key_from_bits(x[idx]), idx};
+                entry = uint2{stream_key_from_bits(x[idx], det), idx};
             } else if constexpr (STAGED) {
                 entry=uint2{s.keys[p],s.indices[p]};
             } else if constexpr (VOLATILE_READ) {
                 const volatile unsigned* vp = reinterpret_cast<const volatile unsigned*>(pairs);
-                entry = uint2{vp[2u * p], vp[2u * p + 1u]};
+                unsigned k0 = vp[2u * p];
+                if constexpr (DET_MODE) {
+                    if (k0 == 0x7fffffffu) k0 = 0x80000000u;
+                }
+                entry = uint2{k0, vp[2u * p + 1u]};
             } else {
                 entry=pairs[p];
             }
         }
         keys[j] = entry.x;
-        if constexpr (!FULL_ROW) indices[j] = entry.y;
+        indices[j] = entry.y;
         if(p<count){lo=min(lo,entry.x);hi=max(hi,entry.x);}
-    }
-    if constexpr (FULL_ROW) {
-        if (__syncthreads_or(magnitude > 0x7f800000u)) {
-            if (!t) {
-                if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
-                else out[0] = 0x3f3f3f3f;
-            }
-            return;
-        }
     }
     // The shared column list can overlap the per-warp extrema slots.
     if constexpr (ALIASED_SHARED_COLUMNS) __syncthreads();
@@ -474,7 +563,7 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
         __syncthreads();
     #pragma unroll
         for(unsigned j=0;j<LIMIT/THREADS;++j){
-            unsigned key=keys[j];bool valid=column(j)<count && (key&mask)==prefix;
+            unsigned key=keys[j];bool valid=(t+j*THREADS)<count && (key&mask)==prefix;
             unsigned bin=(key>>shift)&255;
             if(shift==first_shift){
                 const unsigned b0=__shfl_sync(0xffffffffu,valid?bin:256u,0);
@@ -485,18 +574,115 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
         }
         __syncthreads();select_hist<THREADS, 256>(s,remain);
         remain-=s.above;prefix|=s.threshold<<shift;mask|=255u<<shift;
-        accept_bucket=remain==s.equal;__syncthreads();
+        accept_bucket=remain==s.equal;
+        if constexpr (DET_MODE) {
+            if (t == 0u) s.minimum[0] = 0u;
+        }
+        __syncthreads();
         if (shift==0) break;
         shift=max(0,shift-8);
     }
-    uint64_t greater = 0, equal = 0;
-#pragma unroll
-    for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
-        bool valid = column(j) < count;
-        greater |= uint64_t(valid && (keys[j] > prefix || (accept_bucket && keys[j] == prefix))) << j;
-        equal |= uint64_t(valid && !accept_bucket && keys[j] == prefix) << j;
+    using MaskT = typename std::conditional<(LIMIT / THREADS <= 32u), unsigned, uint64_t>::type;
+    MaskT greater = 0, equal = 0;
+    if (det && !accept_bucket && remain > 0u) {
+        // Resolve excess ties at `prefix` by smallest column index.
+        // Fast 2-barrier small-tie path (eq <= 64, covers >99% of real Kimi rows vs 12 barriers).
+        unsigned max_tie_col = 0u;
+        if (first_shift >= 0 && s.equal <= 64u) {
+            const unsigned eq_total = s.equal;
+        #pragma unroll
+            for (unsigned j = 0u; j < LIMIT / THREADS; ++j) {
+                const unsigned p = t + j * THREADS;
+                if (p < count && keys[j] == prefix) {
+                    const unsigned slot = atomicAdd(&s.minimum[0], 1u);
+                    s.hist[slot] = indices[j];
+                }
+            }
+            __syncthreads();
+            if (t < eq_total) {
+                const unsigned my_col = s.hist[t];
+                unsigned rk = 0u;
+            #pragma unroll 1
+                for (unsigned k = 0u; k < eq_total; ++k) {
+                    rk += unsigned(s.hist[k] < my_col);
+                }
+                if (rk == remain - 1u) s.minimum[0] = my_col;
+            }
+            __syncthreads();
+            max_tie_col = s.minimum[0];
+        } else {
+            // Skip leading 0xff bytes when max column index <= 65536 (or <= 256).
+            const unsigned max_col_bound = a.vocab_size;
+            const int first_tie_shift = (max_col_bound > 65536u) ? 16 : ((max_col_bound > 256u) ? 8 : 0);
+            unsigned inv_idx_prefix = (first_tie_shift < 16 ? 0xff0000u : 0u) | (first_tie_shift < 8 ? 0x00ff00u : 0u);
+            unsigned inv_idx_mask = inv_idx_prefix, tie_rem = remain;
+            for (int shift = first_tie_shift; shift >= 0; shift -= 8) {
+                for (unsigned b = t; b < 256; b += THREADS) s.hist[b] = 0;
+                __syncthreads();
+            #pragma unroll
+                for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
+                    const unsigned p = t + j * THREADS;
+                    const unsigned inv_col = (~indices[j]) & 0xffffffu;
+                    if (p < count && keys[j] == prefix && (inv_col & inv_idx_mask) == inv_idx_prefix) {
+                        atomicAdd(&s.hist[(inv_col >> shift) & 255u], 1u);
+                    }
+                }
+                __syncthreads();
+                select_hist<THREADS, 256>(s, tie_rem);
+                tie_rem -= s.above;
+                inv_idx_prefix |= s.threshold << shift;
+                inv_idx_mask |= 255u << shift;
+                __syncthreads();
+                if (tie_rem == s.equal) break;
+            }
+            max_tie_col = (~inv_idx_prefix) & 0xffffffu;
+        }
+    #pragma unroll
+        for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
+            const unsigned p = t + j * THREADS;
+            const bool keep = (p < count) && (keys[j] > prefix || (keys[j] == prefix && indices[j] <= max_tie_col));
+            greater |= MaskT(keep) << j;
+        }
+    } else {
+    #pragma unroll
+        for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
+            const bool valid = (t + j * THREADS) < count;
+            greater |= MaskT(valid && (keys[j] > prefix || (accept_bucket && keys[j] == prefix))) << j;
+            equal |= MaskT(valid && !accept_bucket && keys[j] == prefix) << j;
+        }
     }
-    unsigned packed = (__popcll(greater) << 16) + __popcll(equal), scan = packed;
+    if constexpr (USE_R10_8_6 && ALLOW_ORDER && (THREADS == 512u || THREADS == 1024u)) {
+        if (sort_out && det && radix_buf1 && a.topk <= 2048u && a.vocab_size <= (1u << 24)) {
+            // In deterministic select, `equal` is always 0 and `greater` holds the exact `a.topk` winners.
+            // Fuse directly into Pass 0 of r10_8_6, reusing dead `keys[]` registers for Pass-0 slots
+            // (skips gt/eq block prefix sum, intermediate buf0 pack+reload, and 3 CTA barriers).
+            // Always sync unconditionally before reusing `radix_buf1` as R10_8_6 scratch:
+            // conditional `if (first_shift < 0) __syncthreads()` triggers an HGGC PPU1.5
+            // scalar-register clobber on `sreg5` across the tie-break diamond, desyncing warps.
+            __syncthreads();
+            auto& sc = *reinterpret_cast<topk_select_fp32::R10_8_6_Scratch<THREADS>*>(radix_buf1);
+            for (uint32_t i = t; i < 1024u; i += THREADS) sc.h0[i] = 0u;
+            __syncthreads();
+            #pragma unroll
+            for (unsigned j = 0u; j < LIMIT / THREADS; ++j) {
+                if ((greater >> j) & 1u) keys[j] = atomicAdd(&sc.h0[indices[j] & 1023u], 1u);
+            }
+            __syncthreads();
+            topk_select_fp32::r10_prefix_1024<THREADS>(sc.h0, sc.wsum);
+            #pragma unroll
+            for (unsigned j = 0u; j < LIMIT / THREADS; ++j) {
+                if ((greater >> j) & 1u) sc.buf0[sc.h0[indices[j] & 1023u] + keys[j]] = indices[j];
+            }
+            static_assert(sizeof(sc.wh) % sizeof(uint32_t) == 0u);
+            constexpr uint32_t WH_U32 = uint32_t(sizeof(sc.wh)) >> 2;
+            for (uint32_t i = t; i < WH_U32; i += THREADS) reinterpret_cast<uint32_t*>(sc.wh)[i] = 0u;
+            __syncthreads();
+            return true;
+        }
+    }
+    const unsigned gt_cnt = sizeof(MaskT) == 4 ? unsigned(__popc(unsigned(greater))) : unsigned(__popcll(uint64_t(greater)));
+    const unsigned eq_cnt = sizeof(MaskT) == 4 ? unsigned(__popc(unsigned(equal))) : unsigned(__popcll(uint64_t(equal)));
+    unsigned packed = (gt_cnt << 16) + eq_cnt, scan = packed;
 #pragma unroll
     for (unsigned d = 1; d < 32; d *= 2) {
         unsigned v = __shfl_up_sync(0xffffffffu, scan, d);
@@ -510,17 +696,58 @@ __device__ void sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
     unsigned preceding = __reduce_add_sync(0xffffffffu, lane < warp ? totals : 0) + scan - packed;
     unsigned all = __reduce_add_sync(0xffffffffu, totals);
     unsigned need = a.topk - (all >> 16), eq_before = preceding & 65535;
-    unsigned quota = need > eq_before ? min(need - eq_before, unsigned(__popcll(equal))) : 0;
+    unsigned quota = need > eq_before ? min(need - eq_before, eq_cnt) : 0;
     unsigned pos = (preceding >> 16) + min(need, eq_before);
+    if constexpr (ALLOW_ORDER && !(USE_R10_8_6 && (THREADS == 512u || THREADS == 1024u))) {
+        if (sort_out && a.topk <= 2u * CAP) {
+            if (radix_buf1 && a.vocab_size <= 131104u) {
+                __syncthreads();
+                if (topk_select_fp32::bm_sort_unique_direct<THREADS, Index, false>(
+                        radix_buf1, radix_buf1 + 4100u, out, offset, a.vocab_size,
+                        [&](uint32_t* bm) {
+                            uint32_t eq_q = quota;
+                            uint32_t p = pos;
+                            #pragma unroll
+                            for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
+                                bool keep = (greater >> j) & 1;
+                                if (((equal >> j) & 1) && eq_q) { keep = true; --eq_q; }
+                                if (keep && p < a.topk) {
+                                    const unsigned col = indices[j];
+                                    atomicOr(&bm[col >> 5], 1u << (col & 31u));
+                                    ++p;
+                                }
+                            }
+                        })) {
+                    return false;
+                }
+            }
+        #pragma unroll
+            for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
+                bool keep = (greater >> j) & 1;
+                if (((equal >> j) & 1) && quota) { keep = true; --quota; }
+                if (keep && pos < a.topk) s.selected[pos++] = indices[j];
+            }
+            __syncthreads();
+            if (radix_buf1 && sort_indices_cub_to_output<THREADS, Index, false>(
+                    radix_buf1, s.selected, a.topk, out, offset, a.vocab_size)) {
+                return false;
+            }
+            const unsigned* sorted = topk_select_fp32::sort_indices_fast_smem<THREADS, (THREADS != 512u || INDEX_ONLY)>(
+                s.selected, radix_buf1, s.hist.data, a.topk, a.vocab_size);
+            topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(sorted, a.topk, out, offset);
+            return false;
+        }
+    }
 #pragma unroll
     for (unsigned j = 0; j < LIMIT / THREADS; ++j) {
         bool keep = (greater >> j) & 1;
         if (((equal >> j) & 1) && quota) { keep = true; --quota; }
-        if (keep && pos < a.topk) {
-            if constexpr (FULL_ROW) out[pos++] = Index(column(j)) + offset;
-            else out[pos++] = Index(indices[j]) + offset;
-        }
+        if (keep && pos < a.topk) out[pos++] = Index(indices[j]) + offset;
     }
+    if constexpr (ALLOW_ORDER && !(USE_R10_8_6 && (THREADS == 512u || THREADS == 1024u))) {
+        if (sort_out) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
+    }
+    return false;
 }
 
 template <uint32_t THREADS, bool SINGLE_WARP = false>
@@ -573,7 +800,7 @@ __device__ void select_stream_rank_grouped(StreamingHistogram<THREADS>& histogra
     __syncthreads();
 }
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool DET_MODE = true, bool SORT_IN_PLACE = DET_MODE>
 __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, StreamingHistogram<THREADS>& h,
                                       uint2* cold_pairs, unsigned& sm_write, unsigned& sm_count,
                                       unsigned (&sm_min)[THREADS / 32], unsigned (&sm_max)[THREADS / 32],
@@ -582,6 +809,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
                                       unsigned initial_write = 0u, unsigned initial_prev_hi = 0xffffffffu) {
     constexpr unsigned WARPS = THREADS / 32, CAP_COLD = 2048u, S_ITERS = 1024u / THREADS;
     const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    constexpr bool det = DET_MODE;
     const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0;
     unsigned previous_hi = initial_prev_hi;
     if (t == 0) sm_write = initial_write;
@@ -593,7 +821,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
     #pragma unroll
         for (unsigned it = 0; it < S_ITERS; ++it) {
             const unsigned idx = t + it * THREADS;
-            const unsigned k = ordered_key_from_bits(scores[unsigned((uint64_t(idx) * len) >> 10)]);
+            const unsigned k = stream_key_from_bits(scores[unsigned((uint64_t(idx) * len) >> 10)], det);
             const bool ok = k >= bounds.x && k < bounds.y;
             sok[it] = ok; sk[it] = k;
             if (ok) { ++sv; s_lo = min(s_lo, k); s_hi = max(s_hi, k); }
@@ -624,7 +852,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
             #pragma unroll
                 for (unsigned j = 0; j < 4u; ++j) {
                     const bool valid = full_vec || (start + j < len);
-                    keys[j] = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                    keys[j] = valid ? stream_key_from_bits(vals[j], det) : 0u;
                     gm |= unsigned(valid && keys[j] >= bounds.y) << j;
                     em |= unsigned(valid && keys[j] >= cut && keys[j] < bounds.y) << j;
                 }
@@ -665,9 +893,12 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
                 } else {
                     auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
                     if (staged <= 1024u)
-                        sample_select_direct<THREADS, Index, 1024u, false, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                        sample_select_direct<THREADS, Index, 1024u, false, false, false, true>(selection, s, staged, cold_pairs, row);
                     else
-                        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                }
+                if constexpr (SORT_IN_PLACE) {
+                    sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
                 }
                 return;
             }
@@ -687,12 +918,16 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         if (t == 0) sm_count = 0u;
         __syncthreads();
         bool ties_full = false;
+        unsigned det_eq_collected = 0u;
         unsigned bin_min = 0xffffffffu, bin_max = 0u, max_col = 0xffffffffu, run_bin = 0xffffffffu, run_cnt = 0u;
         const unsigned full = len / (THREADS * 4u) * (THREADS * 4u);
         for (unsigned base = 0; base < len; base += THREADS * 4u) {
-            if (emit_ties && !whole && (higher == 0u || bounds.y >= previous_hi)) {
+            if (!det && emit_ties && !whole && (higher == 0u || bounds.y >= previous_hi)) {
                 const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&sm_count, 0u) : 0u, 0);
                 if (cur >= remaining) break;
+            }
+            if (det && emit_ties && !whole && (higher == 0u || bounds.y >= previous_hi) && det_eq_collected >= remaining) {
+                break;
             }
             const unsigned start = base + t * 4u;
             const bool full_vec = base < full;
@@ -704,7 +939,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         #pragma unroll
             for (unsigned j = 0; j < 4u; ++j) {
                 const bool valid = full_vec || (start + j < len);
-                keys[j] = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                keys[j] = valid ? stream_key_from_bits(vals[j], det) : 0u;
                 const bool is_gt = valid && keys[j] >= bounds.y && keys[j] < previous_hi;
                 const bool is_eq = valid && keys[j] >= bounds.x && keys[j] < bounds.y;
                 gm |= unsigned(is_gt) << j; em |= unsigned(is_eq) << j;
@@ -741,6 +976,21 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
                         for (unsigned j = 0; j < 4u; ++j)
                             if (((em >> j) & 1u) && higher + slots[j] < a.topk) out[higher + slots[j]] = Index(start + j) + offset;
                     }
+                } else if (det) {
+                    if (det_eq_collected < remaining) {
+                        if (__syncthreads_or(em != 0u)) {
+                            const auto p = topk_select_common::block_prefix(sm_min, unsigned(__popc(em)));
+                            unsigned slot = det_eq_collected + p.exclusive;
+                        #pragma unroll
+                            for (unsigned j = 0; j < 4u; ++j) {
+                                if ((em >> j) & 1u) {
+                                    if (slot < remaining) out[higher + slot] = Index(start + j) + offset;
+                                    ++slot;
+                                }
+                            }
+                            det_eq_collected += p.total;
+                        }
+                    }
                 } else if (!ties_full) {
                     const unsigned cur = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&sm_count, 0u) : 0u, 0);
                     if (cur >= remaining) { ties_full = true; }
@@ -760,17 +1010,30 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         }
         if (single_max) {
             const unsigned wmax = __reduce_max_sync(0xffffffffu, max_col != 0xffffffffu ? bin_max : 0u);
-            const unsigned win_mask = __ballot_sync(0xffffffffu, max_col != 0xffffffffu && bin_max == wmax);
-            const unsigned wcol = win_mask ? __shfl_sync(0xffffffffu, max_col, unsigned(__ffs(win_mask) - 1)) : 0xffffffffu;
+            unsigned wcol;
+            if (det) {
+                wcol = __reduce_min_sync(0xffffffffu, (max_col != 0xffffffffu && bin_max == wmax) ? max_col : 0xffffffffu);
+            } else {
+                const unsigned win_mask = __ballot_sync(0xffffffffu, max_col != 0xffffffffu && bin_max == wmax);
+                wcol = win_mask ? __shfl_sync(0xffffffffu, max_col, unsigned(__ffs(win_mask) - 1)) : 0xffffffffu;
+            }
             if (lane == 0) { sm_max[warp] = wmax; sm_min[warp] = wcol; }
             __syncthreads();
             if (warp == 0) {
                 const unsigned col = lane < WARPS ? sm_min[lane] : 0xffffffffu;
                 const bool ok = col != 0xffffffffu;
                 const unsigned gmax = __reduce_max_sync(0xffffffffu, ok ? sm_max[lane] : 0u);
-                const unsigned gmask = __ballot_sync(0xffffffffu, ok && sm_max[lane] == gmax);
-                const unsigned gcol = gmask ? __shfl_sync(0xffffffffu, col, unsigned(__ffs(gmask) - 1)) : 0u;
+                unsigned gcol;
+                if (det) {
+                    gcol = __reduce_min_sync(0xffffffffu, (ok && sm_max[lane] == gmax) ? col : 0xffffffffu);
+                } else {
+                    const unsigned gmask = __ballot_sync(0xffffffffu, ok && sm_max[lane] == gmax);
+                    gcol = gmask ? __shfl_sync(0xffffffffu, col, unsigned(__ffs(gmask) - 1)) : 0u;
+                }
                 if (lane == 0 && higher < a.topk) out[higher] = Index(gcol) + offset;
+            }
+            if constexpr (SORT_IN_PLACE) {
+                sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
             }
             return;
         }
@@ -785,7 +1048,12 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
             }
         }
         __syncthreads();
-        if (emit_ties) return;
+        if (emit_ties) {
+            if constexpr (SORT_IN_PLACE) {
+                sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
+            }
+            return;
+        }
         if (stage) break;
         bin_min = __reduce_min_sync(0xffffffffu, bin_min); bin_max = __reduce_max_sync(0xffffffffu, bin_max);
         if (lane == 0) { sm_min[warp] = bin_min; sm_max[warp] = bin_max; }
@@ -813,72 +1081,84 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         for (unsigned i = t; i < population; i += THREADS) out[higher + i] = Index(cold_pairs[i].y) + offset;
     } else {
         auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
-        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, false, true>(selection, s, population, cold_pairs, row);
+        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true>(selection, s, population, cold_pairs, row);
+    }
+    if constexpr (SORT_IN_PLACE) {
+        sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
     }
 }
 
-template <uint32_t THREADS, typename Index, bool DIRECT,
-         bool GROUP_RANK = false, bool FAST_GROUP_RANK = GROUP_RANK, bool PAIR_RESERVATION = false,
-         bool DEFER_OVERFLOW = true>
-__device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
-                                StreamingHistogram<THREADS>& coarse_hist, unsigned row = blockIdx.x) {
-    const unsigned t = threadIdx.x;
-    const int end = a.end_ptr ? a.end_ptr[row] : int(a.vocab_size);
-    if (end < 0 || unsigned(end) > a.vocab_size) {
-        if (t == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-        return;
-    }
-    const unsigned len = unsigned(end);
-    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
-    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-    const auto reject_nan = [&] {
-        if (t == 0) {
-            if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
-            else out[0] = 0x3f3f3f3f;
+template <uint32_t THREADS, typename Index, bool DECODE = true>
+__device__ __forceinline__ void emit_short_row_cta(
+    const TopkSelectArgs& a, const unsigned* scores, Index* out, unsigned len, int offset) {
+    if constexpr (DECODE) {
+        if (__builtin_expect(topk_decode_skip_short_nan(a), 0)) {
+            write_short_indices<Index, THREADS>(out, a.topk, len, offset, a.idx_oob_fill_value);
+            return;
         }
-    };
-    if (len <= a.topk) {
-        bool invalid = false;
-        for (unsigned col = t; col < len; col += THREADS) invalid |= is_nan_bits(scores[col]);
-        if (__syncthreads_or(invalid)) reject_nan();
-        else write_short_indices<Index, THREADS>(out, a.topk, len, offset, a.idx_oob_fill_value);
-        return;
     }
-    for (unsigned b = t; b < 4096; b += THREADS) coarse_hist.hist[b] = 0;
+    bool invalid = false;
+    for (unsigned col = threadIdx.x; col < len; col += THREADS) invalid |= is_nan_bits(scores[col]);
+    if (__syncthreads_or(invalid)) topk_select_fp32::write_nan_sentinel_cta<Index, DECODE>(a, out);
+    else write_short_indices<Index, THREADS>(out, a.topk, len, offset, a.idx_oob_fill_value);
+}
+
+template <uint32_t THREADS>
+__device__ __forceinline__ bool build_coarse_hist_4096(
+    const unsigned* scores, unsigned len, StreamingHistogram<THREADS>& coarse_hist) {
+    const unsigned t = threadIdx.x;
+    for (unsigned b = t; b < 4096u; b += THREADS) coarse_hist.hist[b] = 0u;
     __syncthreads();
-    unsigned magnitude = 0;
-    auto count = [&](unsigned bits) {
-        const unsigned absolute = bits & 0x7fffffffu;
-        magnitude = max(magnitude, absolute);
-        atomicAdd(&coarse_hist.hist[recover_bin(bits)], 1u);
+    unsigned magnitude = 0u;
+    const auto count = [&](unsigned bits) {
+        magnitude = max(magnitude, bits & 0x7fffffffu);
+        atomicAdd(&coarse_hist.hist[recover_bin(bits, false)], 1u);
     };
     const auto count_vector = [&](uint4 words) {
         count(words.x); count(words.y); count(words.z); count(words.w);
     };
     // Issue the next aligned vector load before updating this tile's counters.
-    constexpr unsigned STRIPE = 4 * THREADS;
-    unsigned col = 4 * t;
-    for (; col + STRIPE + 3 < len; col += 2 * STRIPE) {
+    constexpr unsigned STRIPE = 4u * THREADS;
+    unsigned col = 4u * t;
+    for (; col + STRIPE + 3u < len; col += 2u * STRIPE) {
         const uint4 u = *reinterpret_cast<const uint4*>(scores + col);
         const uint4 v = *reinterpret_cast<const uint4*>(scores + col + STRIPE);
         count_vector(u); count_vector(v);
     }
-    if (col + 3 < len) count_vector(*reinterpret_cast<const uint4*>(scores + col));
+    if (col + 3u < len) count_vector(*reinterpret_cast<const uint4*>(scores + col));
     if (t < (len & 3u)) count(scores[(len & ~3u) + t]);
-    if (__syncthreads_or(magnitude > 0x7f800000u)) {
-        reject_nan();
+    return __syncthreads_or(magnitude > 0x7f800000u);
+}
+
+template <uint32_t THREADS, typename Index, bool DET_MODE>
+__device__ __forceinline__ void stream_bm_collect_and_emit(
+    Shared<THREADS>& s, unsigned* bm, const unsigned* scores, Index* out,
+    unsigned len, int offset, uint2 bounds, unsigned population, unsigned remaining,
+    bool compare_float);
+
+// Increase uses streaming_exact_increase. Fast (including fast MTP decode) keeps
+// the histogram and bitmap on the same ordered signed-zero keys.
+template <uint32_t THREADS, typename Index, bool DECODE = true>
+__device__ void streaming_exact_fast(TopkSelectArgs a, Shared<THREADS>& s,
+                                     StreamingHistogram<THREADS>& coarse_hist, unsigned row,
+                                     unsigned* bm_opt, unsigned pre_len = UINT32_MAX) {
+    const unsigned t = threadIdx.x;
+    const unsigned len = pre_len != UINT32_MAX ? pre_len : topk_select_fp32::resolve_row_length<DECODE>(a, row);
+    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
+    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
+    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+    if (pre_len == UINT32_MAX && len <= a.topk) {
+        emit_short_row_cta<THREADS, Index, DECODE>(a, scores, out, len, offset);
         return;
     }
-    if (GROUP_RANK) {
-        select_stream_rank_grouped<THREADS, FAST_GROUP_RANK>(coarse_hist, a.topk);
-    } else {
-        select_hist<THREADS, 4096>(coarse_hist, a.topk);
+    if (build_coarse_hist_4096<THREADS>(scores, len, coarse_hist)) {
+        topk_select_fp32::write_nan_sentinel_cta<Index, DECODE>(a, out);
+        return;
     }
+    select_hist<THREADS, 4096>(coarse_hist, a.topk);
     const unsigned bin = coarse_hist.threshold;
     const uint2 bounds = recover_bounds(bin);
     unsigned population = coarse_hist.equal, remaining = a.topk - coarse_hist.above;
-    static_assert(DIRECT, "streaming_exact requires DIRECT=true");
     // All threads have copied the coarse rank before reusing its shared storage.
     __syncthreads();
     if (!t) s.write = s.count = 0;
@@ -901,7 +1181,7 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
             #pragma unroll
                 for (unsigned j = 0; j < 4u; ++j) {
                     const bool valid = full_vec || (start + j < len);
-                    const unsigned key = valid ? ordered_key_from_bits(vals[j]) : 0u;
+                    const unsigned key = valid ? stream_key_from_bits(vals[j], false) : 0u;
                     gm |= unsigned(valid && key >= bounds.y) << j;
                     em |= unsigned(valid && key >= bounds.x && key < bounds.y) << j;
                 }
@@ -922,29 +1202,34 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
             }
             return;
         }
-        if constexpr (DEFER_OVERFLOW) {
-            if (a.ppu_workspace) {
-                if (t == 0) {
-                    auto* flags = static_cast<unsigned*>(a.ppu_workspace);
-                    auto* m = flags + a.batch_size + uint64_t(row) * 4u;
-                    m[0] = bounds.x;
-                    m[1] = bounds.y;
-                    m[2] = population;
-                    m[3] = remaining;
-                    flags[row] = 1u;
-                }
-                return;
+        if (a.ppu_workspace) {
+            if (t == 0) {
+                auto* flags = static_cast<unsigned*>(a.ppu_workspace);
+                auto* m = flags + a.batch_size + uint64_t(row) * 4u;
+                m[0] = bounds.x;
+                m[1] = bounds.y;
+                m[2] = population;
+                m[3] = remaining;
+                flags[row] = 1u;
             }
+            return;
         }
         if (t == 0) kerutils::trap();
         return;
     }
     // The zero, zero-adjacent, and saturated bins need integer endpoints.
     const bool compare_float = (bin > 0u && bin < 2046u) || (bin > 2049u && bin < 4095u);
+    if constexpr (DeviceArchTraits::kArchCode == 150) {
+        if (bm_opt && len <= 65536u && a.topk <= 2u * CAP) {
+            stream_bm_collect_and_emit<THREADS, Index, false>(
+                s, bm_opt, scores, out, len, offset, bounds, population, remaining, compare_float);
+            return;
+        }
+    }
     if (compare_float)
-        collect_paired_direct<THREADS, Index, true, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
+        collect_paired_direct<THREADS, Index, true>(s, scores, out, len, bounds, offset);
     else
-        collect_paired_direct<THREADS, Index, false, false, PAIR_RESERVATION>(s, scores, out, len, bounds, offset);
+        collect_paired_direct<THREADS, Index, false>(s, scores, out, len, bounds, offset);
     __syncthreads();
     const unsigned higher = a.topk - remaining;
     if (remaining == population) {
@@ -956,23 +1241,507 @@ __device__ void streaming_exact(TopkSelectArgs a, Shared<THREADS>& s,
         selection.topk = remaining;
         selection.output_index = out + higher;
         selection.stride_output_index_batch = 0;
-        sample_select_direct<THREADS, Index, CAP, true>(selection, s, population, nullptr, row);
+        sample_select_direct<THREADS, Index, CAP, true, false, false, false, false, false>(selection, s, population, nullptr, row);
     }
 }
 
+template <uint32_t THREADS, bool FP>
+__device__ __forceinline__ void collect_paired_smem(Shared<THREADS>& s, unsigned* gt_buf,
+                                                    const unsigned* scores, unsigned len,
+                                                    uint2 bounds) {
+    const float low = __uint_as_float(bounds.x & 0x80000000u ? bounds.x ^ 0x80000000u : ~bounds.x);
+    const float high = __uint_as_float(bounds.y & 0x80000000u ? bounds.y ^ 0x80000000u : ~bounds.y);
+    auto masks = [&]<bool FULL>(uint4 values, unsigned first) {
+        const unsigned bits[4] = {values.x, values.y, values.z, values.w};
+        unsigned high_mask = 0u, boundary_mask = 0u, keys[4];
+    #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            const bool valid = FULL || first + j < len;
+            if constexpr (!FP) keys[j] = canonical_key_from_bits(bits[j]);
+            const bool higher = FP ? __uint_as_float(bits[j]) >= high : keys[j] >= bounds.y;
+            const bool in_range = FP ? __uint_as_float(bits[j]) >= low : keys[j] >= bounds.x;
+            high_mask |= unsigned(valid && higher) << j;
+            boundary_mask |= unsigned(valid && in_range && !higher) << j;
+        }
+        return uint2{high_mask, boundary_mask};
+    };
+    const auto append = [&](uint4 values, unsigned first, uint2 mask, uint2& pos) {
+        const unsigned bits[4] = {values.x, values.y, values.z, values.w};
+        const unsigned high_mask = mask.x, boundary_mask = mask.y;
+    #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            if ((high_mask >> j) & 1u) gt_buf[pos.x++] = first + j;
+            if ((boundary_mask >> j) & 1u) {
+                s.keys[pos.y] = canonical_key_from_bits(bits[j]);
+                s.indices[pos.y++] = first + j;
+            }
+        }
+    };
+    const auto collect = [&]<bool FULL>(uint4 values, unsigned first) {
+        const uint2 mask = masks.template operator()<FULL>(values, first);
+        uint2 pos = reserve_vector(&s.write, &s.count, mask.x, mask.y);
+        append(values, first, mask, pos);
+    };
+    constexpr unsigned STRIDE = 4u * THREADS;
+    const unsigned full = (len / STRIDE) * STRIDE;
+    const unsigned stripe = 4u * threadIdx.x;
+    unsigned base = 0u;
+    for (; base + STRIDE < full; base += 2u * STRIDE) {
+        const unsigned first = base + stripe, second = first + STRIDE;
+        uint4 u{}, v{};
+        load_global_pair(scores + first, scores + second, u, v);
+        collect.template operator()<true>(u, first);
+        collect.template operator()<true>(v, second);
+    }
+    if (base < full) {
+        const unsigned first = base + stripe;
+        collect.template operator()<true>(*reinterpret_cast<const uint4*>(scores + first), first);
+        base += STRIDE;
+    }
+    if (base < len) {
+        const unsigned first = base + stripe;
+        collect.template operator()<false>(load4(scores, first, len), first);
+    }
+}
+
+template <uint32_t THREADS, bool FP, bool DET_MODE = true>
+__device__ __forceinline__ void collect_paired_bm(Shared<THREADS>& s, unsigned* bm,
+                                                  const unsigned* scores, unsigned len,
+                                                  uint2 bounds) {
+    const float low = __uint_as_float(bounds.x & 0x80000000u ? bounds.x ^ 0x80000000u : ~bounds.x);
+    const float high = __uint_as_float(bounds.y & 0x80000000u ? bounds.y ^ 0x80000000u : ~bounds.y);
+    const auto collect = [&]<bool FULL>(uint4 values, unsigned first) {
+        const unsigned bits[4] = {values.x, values.y, values.z, values.w};
+        unsigned high_mask = 0u, boundary_mask = 0u;
+    #pragma unroll
+        for (unsigned j = 0u; j < 4u; ++j) {
+            const bool valid = FULL || first + j < len;
+            const unsigned key = FP ? 0u : stream_key_from_bits(bits[j], DET_MODE);
+            const bool higher = FP ? __uint_as_float(bits[j]) >= high : key >= bounds.y;
+            const bool in_range = FP ? __uint_as_float(bits[j]) >= low : key >= bounds.x;
+            high_mask |= unsigned(valid && higher) << j;
+            boundary_mask |= unsigned(valid && in_range && !higher) << j;
+        }
+        if (high_mask) atomicOr(&bm[first >> 5], high_mask << (first & 31u));
+        if (__any_sync(0xffffffffu, boundary_mask)) {
+            const uint4 pos = reserve_sample(&s.count, boundary_mask);
+            const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+        #pragma unroll
+            for (unsigned j = 0u; j < 4u; ++j) {
+                if ((boundary_mask >> j) & 1u) {
+                    s.keys[slots[j]] = stream_key_from_bits(bits[j], DET_MODE);
+                    s.indices[slots[j]] = first + j;
+                }
+            }
+        }
+    };
+    constexpr unsigned STRIDE = 4u * THREADS;
+    const unsigned full = (len / STRIDE) * STRIDE;
+    const unsigned stripe = 4u * threadIdx.x;
+    unsigned base = 0u;
+    for (; base + STRIDE < full; base += 2u * STRIDE) {
+        const unsigned first = base + stripe, second = first + STRIDE;
+        uint4 u{}, v{};
+        load_global_pair(scores + first, scores + second, u, v);
+        collect.template operator()<true>(u, first);
+        collect.template operator()<true>(v, second);
+    }
+    if (base < full) {
+        const unsigned first = base + stripe;
+        collect.template operator()<true>(*reinterpret_cast<const uint4*>(scores + first), first);
+        base += STRIDE;
+    }
+    if (base < len) {
+        const unsigned first = base + stripe;
+        collect.template operator()<false>(load4(scores, first, len), first);
+    }
+}
+
+template <uint32_t THREADS, bool DET_MODE = true>
+__device__ __forceinline__ void select_eq_to_bm(Shared<THREADS>& s, unsigned* bm,
+                                              unsigned population, unsigned remaining,
+                                              unsigned max_col_bound) {
+    if (remaining == 0u || population == 0u) return;
+    constexpr unsigned WARPS = THREADS / 32u;
+    constexpr unsigned ITEMS = CAP / THREADS;
+    static_assert(ITEMS >= 1u && ITEMS <= 4u);
+    const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    if (remaining >= population) {
+        for (unsigned i = t; i < population; i += THREADS) {
+            const unsigned col = s.indices[i];
+            atomicOr(&bm[col >> 5], 1u << (col & 31u));
+        }
+        return;
+    }
+    unsigned keys[ITEMS], idxs[ITEMS];
+    unsigned lo = 0xffffffffu, hi = 0u;
+#pragma unroll
+    for (unsigned j = 0u; j < ITEMS; ++j) {
+        const unsigned p = t + j * THREADS;
+        if (p < population) {
+            keys[j] = s.keys[p];
+            idxs[j] = s.indices[p];
+            lo = min(lo, keys[j]);
+            hi = max(hi, keys[j]);
+        } else {
+            keys[j] = 0u;
+            idxs[j] = 0u;
+        }
+    }
+    lo = __reduce_min_sync(0xffffffffu, lo);
+    hi = __reduce_max_sync(0xffffffffu, hi);
+    if (lane == 0u) { s.minimum[warp] = lo; s.warps[warp] = hi; }
+    __syncthreads();
+    lo = __reduce_min_sync(0xffffffffu, lane < WARPS ? s.minimum[lane] : 0xffffffffu);
+    hi = __reduce_max_sync(0xffffffffu, lane < WARPS ? s.warps[lane] : 0u);
+    const unsigned diff = lo ^ hi;
+    const int first_shift = diff ? ((31 - __clz(diff)) & ~7) : -8;
+    unsigned mask = first_shift == 24 ? 0u : (first_shift < 0 ? 0xffffffffu : (0xffffffffu << (first_shift + 8)));
+    unsigned prefix = lo & mask, remain = remaining;
+    bool accept_bucket = false;
+    for (int shift = first_shift; shift >= 0 && !accept_bucket;) {
+        for (unsigned b = t; b < 256u; b += THREADS) s.hist[b] = 0u;
+        __syncthreads();
+    #pragma unroll
+        for (unsigned j = 0u; j < ITEMS; ++j) {
+            const unsigned p = t + j * THREADS;
+            const bool valid = p < population && (keys[j] & mask) == prefix;
+            const unsigned bin = (keys[j] >> shift) & 255u;
+            if (valid) atomicAdd(&s.hist[bin], 1u);
+        }
+        __syncthreads();
+        select_hist<THREADS, 256>(s, remain);
+        remain -= s.above;
+        prefix |= s.threshold << shift;
+        mask |= 255u << shift;
+        accept_bucket = (remain == s.equal);
+        __syncthreads();
+        if (shift == 0) break;
+        shift = max(0, shift - 8);
+    }
+    if (accept_bucket || remain == 0u) {
+    #pragma unroll
+        for (unsigned j = 0u; j < ITEMS; ++j) {
+            const unsigned p = t + j * THREADS;
+            if (p < population && (keys[j] > prefix || (accept_bucket && keys[j] == prefix))) {
+                const unsigned col = idxs[j];
+                atomicOr(&bm[col >> 5], 1u << (col & 31u));
+            }
+        }
+        return;
+    }
+    if constexpr (!DET_MODE) {
+        if (t == 0u) s.write = 0u;
+        __syncthreads();
+    #pragma unroll
+        for (unsigned j = 0u; j < ITEMS; ++j) {
+            const unsigned p = t + j * THREADS;
+            const bool is_gt = p < population && keys[j] > prefix;
+            const bool is_eq = p < population && keys[j] == prefix;
+            if (is_gt) {
+                const unsigned col = idxs[j];
+                atomicOr(&bm[col >> 5], 1u << (col & 31u));
+            }
+            if (is_eq) {
+                const unsigned slot = atomicAdd(&s.write, 1u);
+                if (slot < remain) {
+                    const unsigned col = idxs[j];
+                    atomicOr(&bm[col >> 5], 1u << (col & 31u));
+                }
+            }
+        }
+        return;
+    }
+    const int first_tie_shift = (max_col_bound > 65536u) ? 16 : ((max_col_bound > 256u) ? 8 : 0);
+    unsigned inv_idx_prefix = (first_tie_shift < 16 ? 0xff0000u : 0u) | (first_tie_shift < 8 ? 0x00ff00u : 0u);
+    unsigned inv_idx_mask = inv_idx_prefix, tie_rem = remain;
+    for (int shift = first_tie_shift; shift >= 0; shift -= 8) {
+        for (unsigned b = t; b < 256u; b += THREADS) s.hist[b] = 0u;
+        __syncthreads();
+    #pragma unroll
+        for (unsigned j = 0u; j < ITEMS; ++j) {
+            const unsigned p = t + j * THREADS;
+            const unsigned inv_col = (~idxs[j]) & 0xffffffu;
+            if (p < population && keys[j] == prefix && (inv_col & inv_idx_mask) == inv_idx_prefix) {
+                atomicAdd(&s.hist[(inv_col >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        select_hist<THREADS, 256>(s, tie_rem);
+        tie_rem -= s.above;
+        inv_idx_prefix |= s.threshold << shift;
+        inv_idx_mask |= 255u << shift;
+        __syncthreads();
+        if (tie_rem == s.equal) break;
+    }
+    const unsigned max_tie_col = (~inv_idx_prefix) & 0xffffffu;
+#pragma unroll
+    for (unsigned j = 0u; j < ITEMS; ++j) {
+        const unsigned p = t + j * THREADS;
+        if (p < population && (keys[j] > prefix || (keys[j] == prefix && idxs[j] <= max_tie_col))) {
+            const unsigned col = idxs[j];
+            atomicOr(&bm[col >> 5], 1u << (col & 31u));
+        }
+    }
+}
+
+template <uint32_t THREADS, typename Index, bool DET_MODE>
+__device__ __forceinline__ void stream_bm_collect_and_emit(
+    Shared<THREADS>& s, unsigned* bm, const unsigned* scores, Index* out,
+    unsigned len, int offset, uint2 bounds, unsigned population, unsigned remaining,
+    bool compare_float) {
+    constexpr unsigned W0 = THREADS <= 512u ? 512u : 1024u;
+    constexpr unsigned W2 = THREADS <= 512u ? 1536u : 2048u;
+    if (len <= W0 * 32u) topk_select_fp32::bm_zero_words<THREADS, W0, false>(bm);
+    else if (len <= 32768u) topk_select_fp32::bm_zero_words<THREADS, 1024u, false>(bm);
+    else if (len <= W2 * 32u) topk_select_fp32::bm_zero_words<THREADS, W2, false>(bm);
+    else topk_select_fp32::bm_zero_words<THREADS, 2048u, false>(bm);
+    __syncthreads();
+    if (compare_float) collect_paired_bm<THREADS, true, DET_MODE>(s, bm, scores, len, bounds);
+    else collect_paired_bm<THREADS, false, DET_MODE>(s, bm, scores, len, bounds);
+    __syncthreads();
+    select_eq_to_bm<THREADS, DET_MODE>(s, bm, population, remaining, len);
+    __syncthreads();
+    if (len <= W0 * 32u) topk_select_fp32::bm_emit_sorted_unique<THREADS, Index, W0, false>(bm, s.warps, out, offset);
+    else if (len <= 32768u) topk_select_fp32::bm_emit_sorted_unique<THREADS, Index, 1024u, false>(bm, s.warps, out, offset);
+    else if (len <= W2 * 32u) topk_select_fp32::bm_emit_sorted_unique<THREADS, Index, W2, false>(bm, s.warps, out, offset);
+    else topk_select_fp32::bm_emit_sorted_unique<THREADS, Index, 2048u, false>(bm, s.warps, out, offset);
+}
+
 template <uint32_t THREADS, typename Index>
+__device__ void streaming_exact_increase(TopkSelectArgs a, IncreaseState<THREADS>& inc,
+                                         StreamingHistogram<THREADS>& coarse_hist,
+                                         unsigned row = blockIdx.x) {
+    constexpr unsigned WARPS = THREADS / 32u;
+    const unsigned t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    const unsigned len = topk_select_fp32::resolve_row_length(a, row);
+    const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
+    auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
+    const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+    if (len <= a.topk) {
+        emit_short_row_cta<THREADS, Index>(a, scores, out, len, offset);
+        return;
+    }
+    if (build_coarse_hist_4096<THREADS>(scores, len, coarse_hist)) {
+        topk_select_fp32::write_nan_sentinel_cta<Index>(a, out);
+        return;
+    }
+    if (t == 0u && coarse_hist.hist[2047u] != 0u) {
+        coarse_hist.hist[2048u] += coarse_hist.hist[2047u];
+        coarse_hist.hist[2047u] = 0u;
+    }
+    __syncthreads();
+
+    select_hist<THREADS, 4096>(coarse_hist, a.topk);
+    const unsigned bin = coarse_hist.threshold;
+    const uint2 bounds = recover_bounds(bin);
+    const unsigned higher = coarse_hist.above;
+    const unsigned population = coarse_hist.equal;
+    const unsigned remaining = a.topk - higher;
+    __syncthreads();
+
+    Shared<THREADS>& s = inc.s;
+    const bool compare_float = (bin > 0u && bin < 2046u) || (bin > 2049u && bin < 4095u);
+    if (population <= CAP && len <= 65536u && a.topk <= 2u * CAP) {
+        // Direct SMEM bitmap inside inc.gt_buf[2048] (65536 bits, 0 extra SMEM):
+        // uses a single load_global_pair scan with 0 per-tile barriers and 0 Merge/CUB sort.
+        if (!t) s.count = 0u;
+        stream_bm_collect_and_emit<THREADS, Index, true>(
+            s, inc.gt_buf, scores, out, len, offset, bounds, population, remaining, compare_float);
+        return;
+    }
+    constexpr unsigned STRIPE = 4u * THREADS;
+    if (population > CAP) {
+        if (bounds.y - bounds.x <= 1u || remaining == population) {
+            if (len <= (THREADS >= 512u ? 65536u : 32768u) || higher == 0u) {
+                // Single-pass ordered direct emit via telescoping (gt, eq) prefix (0 sort, early exit).
+                const unsigned aligned_full = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0u
+                    ? (len / STRIPE) * STRIPE : 0u;
+                unsigned rem_eq = remaining, out_pos = 0u, pbuf = 0u;
+                for (unsigned base = 0u; base < len && out_pos < a.topk; base += STRIPE) {
+                    const unsigned start = base + 4u * t;
+                    const uint4 v = base < aligned_full
+                        ? *reinterpret_cast<const uint4*>(scores + start)
+                        : load4(scores, start, len);
+                    const unsigned vals[4] = {v.x, v.y, v.z, v.w};
+                    unsigned gm = 0u, em = 0u;
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j) {
+                        const bool valid = start + j < len;
+                        const unsigned key = valid ? canonical_key_from_bits(vals[j]) : 0u;
+                        gm |= unsigned(valid && key >= bounds.y) << j;
+                        em |= unsigned(valid && key >= bounds.x && key < bounds.y) << j;
+                    }
+                    const unsigned pcnt = (unsigned(__popc(gm)) << 16) | unsigned(__popc(em));
+                    const unsigned icnt = warp_level_inclusive_prefix_sum(pcnt);
+                    unsigned* box = s.hist.data + pbuf * WARPS;
+                    if (lane == 31u) box[warp] = icnt;
+                    __syncthreads();
+                    const unsigned wv = lane < WARPS ? box[lane] : 0u;
+                    const unsigned pre = (icnt - pcnt) + __reduce_add_sync(0xffffffffu, lane < warp ? wv : 0u);
+                    const unsigned rtot = __reduce_add_sync(0xffffffffu, wv);
+                    pbuf ^= 1u;
+
+                    const unsigned b_gt = pre >> 16, b_eq = pre & 0xffffu;
+                    const unsigned t_gt = rtot >> 16, t_eq = min(rtot & 0xffffu, rem_eq);
+                    unsigned my_eq = b_eq < rem_eq ? min(unsigned(__popc(em)), rem_eq - b_eq) : 0u;
+                    unsigned pos = out_pos + b_gt + min(b_eq, rem_eq);
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j) {
+                        if ((gm >> j) & 1u) {
+                            out[pos++] = Index(start + j) + offset;
+                        } else if (((em >> j) & 1u) && my_eq) {
+                            --my_eq;
+                            out[pos++] = Index(start + j) + offset;
+                        }
+                    }
+                    rem_eq -= t_eq;
+                    out_pos += t_gt + t_eq;
+                }
+                return;
+            }
+            if (!t) s.write = s.count = 0u;
+            __syncthreads();
+            const unsigned full = (len / STRIPE) * STRIPE;
+            const bool whole = (remaining == population);
+            unsigned det_eq_collected = 0u;
+            for (unsigned base = 0u; base < len; base += STRIPE) {
+                const unsigned start = base + 4u * t;
+                const bool full_vec = base < full;
+                const uint4 v = full_vec ? *reinterpret_cast<const uint4*>(scores + start) : load4(scores, start, len);
+                const unsigned vals[4] = {v.x, v.y, v.z, v.w};
+                unsigned gm = 0u, em = 0u;
+                #pragma unroll
+                for (unsigned j = 0u; j < 4u; ++j) {
+                    const bool valid = full_vec || (start + j < len);
+                    const unsigned key = valid ? canonical_key_from_bits(vals[j]) : 0u;
+                    gm |= unsigned(valid && key >= bounds.y) << j;
+                    em |= unsigned(valid && key >= bounds.x && key < bounds.y) << j;
+                }
+                if (__any_sync(0xffffffffu, gm)) {
+                    const uint4 pos = reserve_sample(&s.write, gm);
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j)
+                        if (((gm >> j) & 1u) && slots[j] < a.topk) inc.gt_buf[slots[j]] = start + j;
+                }
+                if (!whole) {
+                    if (det_eq_collected < remaining) {
+                        const auto p = topk_select_common::block_prefix(s.warps, unsigned(__popc(em)));
+                        unsigned slot = det_eq_collected + p.exclusive;
+                        #pragma unroll
+                        for (unsigned j = 0u; j < 4u; ++j) {
+                            if ((em >> j) & 1u) {
+                                if (slot < remaining) inc.gt_buf[higher + slot] = start + j;
+                                ++slot;
+                            }
+                        }
+                        det_eq_collected += p.total;
+                    }
+                } else if (__any_sync(0xffffffffu, em)) {
+                    const uint4 pos = reserve_sample(&s.count, em);
+                    const unsigned slots[4] = {pos.x, pos.y, pos.z, pos.w};
+                    #pragma unroll
+                    for (unsigned j = 0u; j < 4u; ++j)
+                        if (((em >> j) & 1u) && slots[j] < remaining) inc.gt_buf[higher + slots[j]] = start + j;
+                }
+            }
+            __syncthreads();
+            if (sort_indices_cub_to_output<THREADS, Index, false>(
+                    &inc, inc.gt_buf, a.topk, out, offset, len)) {
+                return;
+            }
+            const unsigned* sorted = topk_select_fp32::sort_indices_fast_smem<THREADS, (THREADS != 512u)>(
+                inc.gt_buf, s.selected, s.hist.data, a.topk, len);
+            topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(sorted, a.topk, out, offset);
+            return;
+        }
+        if (a.ppu_workspace) {
+            if (t == 0) {
+                auto* flags = static_cast<unsigned*>(a.ppu_workspace);
+                auto* m = flags + a.batch_size + uint64_t(row) * 4u;
+                m[0] = bounds.x;
+                m[1] = bounds.y;
+                m[2] = population;
+                m[3] = remaining;
+                flags[row] = 1u;
+            }
+            return;
+        }
+        if (t == 0) kerutils::trap();
+        return;
+    }
+
+    // Tier-3 Fusion (N > 64K): Async SMEM gt_buf collection + SMEM boundary refinement + in-SMEM bitmap/sort.
+    if (!t) s.write = s.count = 0u;
+    __syncthreads();
+    if (compare_float)
+        collect_paired_smem<THREADS, true>(s, inc.gt_buf, scores, len, bounds);
+    else
+        collect_paired_smem<THREADS, false>(s, inc.gt_buf, scores, len, bounds);
+    __syncthreads();
+    if (remaining == population) {
+        for (unsigned i = t; i < population; i += THREADS) inc.gt_buf[higher + i] = s.indices[i];
+    } else if (population <= 64u) {
+        finish_small_rank_bucket<THREADS, unsigned, false>(inc.gt_buf, 0, s, higher, population, remaining);
+    } else {
+        auto selection = a;
+        selection.topk = remaining;
+        selection.output_index = inc.gt_buf + higher;
+        selection.stride_output_index_batch = 0;
+        selection.output_idx_offset = nullptr;
+        sample_select_direct<THREADS, unsigned, CAP, true, false, false, false, false>(
+            selection, s, population, nullptr, row);
+    }
+    __syncthreads();
+    if (len <= 131104u && a.topk <= 2u * CAP) {
+        static_assert(sizeof(IncreaseState<THREADS>) >= 4116u * sizeof(unsigned));
+        constexpr unsigned K_IPT = (2u * CAP) / THREADS;
+        unsigned my_cols[K_IPT];
+        unsigned my_n = 0u;
+    #pragma unroll
+        for (unsigned j = 0u; j < K_IPT; ++j) {
+            const unsigned idx = t + j * THREADS;
+            if (idx < a.topk) my_cols[my_n++] = inc.gt_buf[idx];
+        }
+        __syncthreads();
+        unsigned* bm = reinterpret_cast<unsigned*>(&inc);
+        if (topk_select_fp32::bm_sort_unique_direct<THREADS, Index, false>(
+                bm, bm + 4100u, out, offset, len,
+                [&](uint32_t* b) {
+                #pragma unroll
+                    for (unsigned j = 0u; j < K_IPT; ++j) {
+                        if (j < my_n) {
+                            const unsigned col = my_cols[j];
+                            atomicOr(&b[col >> 5], 1u << (col & 31u));
+                        }
+                    }
+                })) {
+            return;
+        }
+    }
+    if (sort_indices_cub_to_output<THREADS, Index, false>(
+            &inc, inc.gt_buf, a.topk, out, offset, len)) {
+        return;
+    }
+    const unsigned* sorted = topk_select_fp32::sort_indices_fast_smem<THREADS, true>(
+        inc.gt_buf, s.selected, s.hist.data, a.topk, len);
+    topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(sorted, a.topk, out, offset);
+}
+
+template <uint32_t THREADS, typename Index, bool DET_MODE>
 __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
     constexpr unsigned WARPS = THREADS / 32;
     const unsigned t = threadIdx.x;
-    const int end = a.end_ptr ? a.end_ptr[row] : int(a.vocab_size);
-    if (end < 0 || unsigned(end) > a.vocab_size) {
-        if (t == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-        return;
-    }
-    const unsigned len = unsigned(end);
+    constexpr bool det = DET_MODE;
+    const unsigned len = topk_select_fp32::resolve_row_length(a, row);
     const auto* x = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
     auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
     const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+    if (len <= a.topk && __builtin_expect(topk_decode_skip_short_nan(a), 0)) {
+        write_short_indices<Index, THREADS>(out, a.topk, len, offset, a.idx_oob_fill_value);
+        return;
+    }
     if (t == 0) s.nan = s.write = s.count = s.eqwrite = 0;
     for (unsigned b = t; b < BINS; b += THREADS) s.hist[b] = 0;
     __syncthreads();
@@ -986,15 +1755,15 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
             maximum_magnitude = max(maximum_magnitude,
                 max(max(v.x & 0x7fffffffu, v.y & 0x7fffffffu), max(v.z & 0x7fffffffu, v.w & 0x7fffffffu)));
             const bool aggregate = len >= 32768u;
-            count_coarse_vector(s.hist.data, v.x, aggregate);
-            count_coarse_vector(s.hist.data, v.y, aggregate);
-            count_coarse_vector(s.hist.data, v.z, aggregate);
-            count_coarse_vector(s.hist.data, v.w, aggregate);
+            count_coarse_vector(s.hist.data, v.x, aggregate, det);
+            count_coarse_vector(s.hist.data, v.y, aggregate, det);
+            count_coarse_vector(s.hist.data, v.z, aggregate, det);
+            count_coarse_vector(s.hist.data, v.w, aggregate, det);
         }
         for (unsigned i = full + t; i < len; i += THREADS) {
             const unsigned bits = x[i];
             maximum_magnitude = max(maximum_magnitude, bits & 0x7fffffffu);
-            atomicAdd(&s.hist[coarse(bits)], 1u);
+            atomicAdd(&s.hist[coarse(bits, det)], 1u);
         }
     } else {
         for (unsigned i = t; i < len; i += THREADS) maximum_magnitude = max(maximum_magnitude, x[i] & 0x7fffffffu);
@@ -1002,10 +1771,7 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
     if (__any_sync(0xffffffffu, maximum_magnitude > 0x7f800000u) && (t & 31) == 0) atomicOr(&s.nan, 1u);
     __syncthreads();
     if (s.nan) {
-        if (t == 0) {
-            if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
-            else out[0] = 0x3f3f3f3f;
-        }
+        topk_select_fp32::write_nan_sentinel_cta<Index>(a, out);
         return;
     }
     if (len <= a.topk) {
@@ -1024,10 +1790,21 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
     __syncthreads();
     if (buffered && ties == remaining) {
         finish_small_rank_bucket<THREADS, Index, true>(out, offset, s, s.above, ties, remaining);
+        if (det) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
         return;
     }
     if (buffered && ties <= 64) {
         finish_small_rank_bucket<THREADS, Index, false>(out, offset, s, s.above, ties, remaining);
+        if (det) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
+        return;
+    }
+    if (buffered && det) {
+        auto selection = a;
+        selection.topk = remaining;
+        selection.output_index = out + s.above;
+        selection.stride_output_index_batch = 0;
+        sample_select_direct<THREADS, Index, CAP, true, false, false, false, true, DET_MODE>(selection, s, ties, nullptr, row);
+        if (det) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
         return;
     }
     unsigned prefix = 0, mask = 0;
@@ -1066,11 +1843,11 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
             const unsigned next = j + THREADS;
             const unsigned bits0 = buffered ? 0 : x[j];
             const unsigned bits1 = !buffered && next < limit ? x[next] : 0;
-            const unsigned key0 = buffered ? rk[j / THREADS] : ordered_key_from_bits(bits0);
-            const unsigned key1 = next < limit ? (buffered ? rk[next / THREADS] : ordered_key_from_bits(bits1)) : 0;
-            if ((buffered || coarse(bits0) == bin) && (key0 & mask) == prefix)
+            const unsigned key0 = buffered ? rk[j / THREADS] : stream_key_from_bits(bits0, det);
+            const unsigned key1 = next < limit ? (buffered ? rk[next / THREADS] : stream_key_from_bits(bits1, det)) : 0;
+            if ((buffered || coarse(bits0, det) == bin) && (key0 & mask) == prefix)
                 atomicAdd(&s.hist[(key0 >> shift) & 255u], 1u);
-            if (next < limit && (buffered || coarse(bits1) == bin) && (key1 & mask) == prefix)
+            if (next < limit && (buffered || coarse(bits1, det) == bin) && (key1 & mask) == prefix)
                 atomicAdd(&s.hist[(key1 >> shift) & 255u], 1u);
         }
         __syncthreads();
@@ -1082,41 +1859,58 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
         __syncthreads();
     }
     const unsigned limit = buffered ? ties : len;
+    unsigned det_eq_collected = 0u;
     for (unsigned base = 0; base < limit; base += THREADS) {
         const unsigned j = base + t;
         const bool active = j < limit;
         const unsigned bits = active && !buffered ? x[j] : 0u;
-        const unsigned key = active ? (buffered ? rk[j / THREADS] : ordered_key_from_bits(bits)) : 0u;
+        const unsigned key = active ? (buffered ? rk[j / THREADS] : stream_key_from_bits(bits, det)) : 0u;
         const unsigned index = active ? (buffered ? ri[j / THREADS] : j) : 0u;
-        const bool in_bin = active && (buffered || coarse(bits) == bin);
+        const bool in_bin = active && (buffered || coarse(bits, det) == bin);
         const bool is_gt = in_bin && (key > prefix || (accept_bucket && key == prefix));
         const bool is_eq = in_bin && !accept_bucket && key == prefix;
+        if (det && !buffered && !accept_bucket) {
+            if (__any_sync(0xffffffffu, is_gt)) {
+                const uint2 slot = reserve_vector(&s.write, &s.eqwrite, unsigned(is_gt), 0u);
+                if (is_gt && slot.x < a.topk) out[slot.x] = Index(index) + offset;
+            }
+            if (det_eq_collected < remaining) {
+                const auto p = topk_select_common::block_prefix(s.warps, unsigned(is_eq));
+                if (is_eq && det_eq_collected + p.exclusive < remaining) {
+                    out[a.topk - remaining + det_eq_collected + p.exclusive] = Index(index) + offset;
+                }
+                det_eq_collected += p.total;
+            }
+            continue;
+        }
         if (!__any_sync(0xffffffffu, is_gt || is_eq)) continue;
         const uint2 slot = reserve_vector(&s.write, &s.eqwrite, unsigned(is_gt), unsigned(is_eq));
         if (is_gt && slot.x < a.topk) out[slot.x] = Index(index) + offset;
         if (is_eq && slot.y < remaining) out[a.topk - remaining + slot.y] = Index(index) + offset;
     }
+    if (det) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
 }
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool DET_MODE = true>
 __device__ __forceinline__ void exact_topk(TopkSelectArgs a) {
     __shared__ Shared<THREADS> s;
-    exact_body<THREADS, Index>(a, s);
+    exact_body<THREADS, Index, DET_MODE>(a, s);
 }
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool DET_MODE = true>
 __device__ __forceinline__ void exact_short_subset(TopkSelectArgs a, uint32_t bounds) {
-    int end = a.end_ptr ? a.end_ptr[blockIdx.x] : int(a.vocab_size);
-    if (!valid_row_length(end, a.vocab_size)) return;
-    if (!RowLengthWindow::unpack_short(bounds).contains(unsigned(end))) return;
+    const unsigned len = topk_select_fp32::resolve_row_length(a, blockIdx.x);
+    if (!RowLengthWindow::unpack_short(bounds).contains(len)) return;
     __shared__ Shared<THREADS> s;
-    exact_body<THREADS, Index>(a, s);
+    exact_body<THREADS, Index, DET_MODE>(a, s);
 }
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool ALLOW_ORDER = true, bool DECODE = true>
 __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Shared<THREADS>& state,
                                         unsigned* histogram, unsigned row = blockIdx.x) {
     constexpr unsigned WARPS = THREADS / 32, VEC_SAMPLES = 512u, CAPACITY = 4096u - BINS;
+    constexpr unsigned SMALLK_MAX = (CAPACITY / 7u + 7u) & ~3u;
+    constexpr unsigned COLLECT_CAP = ALLOW_ORDER ? (CAPACITY - SMALLK_MAX) : CAPACITY;
     if (a.topk * 7u > CAPACITY || length <= 16384u || a.return_value || a.sorted_value || a.sorted_index) return false;
     const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
     if ((reinterpret_cast<uintptr_t>(scores) & 15u) != 0u) return false;
@@ -1175,7 +1969,7 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
         rem_rank -= above; s_prefix |= threshold << shift; s_mask |= 255u << shift;
         eq_cnt = tied; sampled_ge = (rank0 - rem_rank) + tied; __syncthreads();
     }
-    if (uint64_t(sampled_ge) * length > uint64_t(CAPACITY - 440u) * 2048u) { __syncthreads(); return false; }
+    if (uint64_t(sampled_ge) * length > uint64_t(COLLECT_CAP - 440u) * 2048u) { __syncthreads(); return false; }
     const unsigned lower = max(0x007fffffu, s_prefix); auto* columns = histogram + BINS; unsigned magnitude = 0u;
     const float low_f = __uint_as_float(lower & 0x80000000u ? lower ^ 0x80000000u : ~lower);
     const auto keep = [&](unsigned b) { return __uint_as_float(b) >= low_f; };
@@ -1187,7 +1981,7 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
         if (!__any_sync(0xffffffffu, m)) return;
         const uint4 slots = reserve_sample(&count, m); const unsigned pos[4] = {slots.x, slots.y, slots.z, slots.w};
     #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) if ((m & (1u << j)) && pos[j] < CAPACITY) columns[pos[j]] = base_col + j;
+        for (unsigned j = 0; j < 4; ++j) if ((m & (1u << j)) && pos[j] < COLLECT_CAP) columns[pos[j]] = base_col + j;
     };
     const unsigned full = length / (4u * THREADS) * (4u * THREADS); unsigned tile = 0u;
     for (; tile + 4u * THREADS < full; tile += 8u * THREADS) {
@@ -1201,9 +1995,9 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
         if (lane == 31u) base_slot = atomicAdd(&count, scan);
         unsigned pos = __shfl_sync(0xffffffffu, base_slot, 31) + scan - cnt;
     #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) if (m0 & (1u << j)) { if (pos < CAPACITY) columns[pos] = first + j; ++pos; }
+        for (unsigned j = 0; j < 4; ++j) if (m0 & (1u << j)) { if (pos < COLLECT_CAP) columns[pos] = first + j; ++pos; }
     #pragma unroll
-        for (unsigned j = 0; j < 4; ++j) if (m1 & (1u << j)) { if (pos < CAPACITY) columns[pos] = second + j; ++pos; }
+        for (unsigned j = 0; j < 4; ++j) if (m1 & (1u << j)) { if (pos < COLLECT_CAP) columns[pos] = second + j; ++pos; }
     }
     for (; tile < full; tile += 4u * THREADS) emit_mask(vec_mask(*reinterpret_cast<const uint4*>(scores + tile + 4u * t)), tile + 4u * t);
     if (tile < length) {
@@ -1216,16 +2010,43 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
     auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
     const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
     if (__syncthreads_or(magnitude > 0x7f800000u)) {
-        if (t == 0) { if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found"); else out[0] = 0x3f3f3f3f; }
+        // Fast decode also fills the tail, independently of the sorting policy.
+        topk_select_fp32::write_nan_sentinel_cta<Index, DECODE>(a, out);
         return true;
     }
     const unsigned total = count;
-    if (total < a.topk || total > CAPACITY) { __syncthreads(); return false; }
-    if (total == a.topk) { for (unsigned i = t; i < total; i += THREADS) out[i] = Index(columns[i]) + offset; return true; }
-    if (total <= 1024u) { sample_select_direct<THREADS, Index, 1024, false, true, false, false, true>(a, state, total, reinterpret_cast<const uint2*>(columns), row); return true; }
-    if (total <= 2048u) { sample_select_direct<THREADS, Index, 2048, false, true, false, false, true>(a, state, total, reinterpret_cast<const uint2*>(columns), row); return true; }
+    constexpr bool det = ALLOW_ORDER;
+    if (total < a.topk || total > COLLECT_CAP) { __syncthreads(); return false; }
+    if (total == a.topk) {
+        if constexpr (ALLOW_ORDER) {
+            if (sort_indices_cub_to_output<THREADS, Index, false>(
+                    histogram, columns, a.topk, out, offset, length)) {
+                return true;
+            }
+            const unsigned* sorted = topk_select_fp32::sort_indices_fast_smem<THREADS, true>(
+                columns, columns + 1024u, histogram, a.topk, length);
+            topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(sorted, a.topk, out, offset);
+            return true;
+        }
+        for (unsigned i = t; i < total; i += THREADS) out[i] = Index(columns[i]) + offset;
+        return true;
+    }
+    if (total <= 1024u) {
+        static_assert(sizeof(StreamingHistogram<THREADS>) >= (4100u + 64u) * sizeof(unsigned));
+        sample_select_direct<THREADS, Index, 1024, false, true, false, true, ALLOW_ORDER, ALLOW_ORDER>(
+            a, state, total, reinterpret_cast<const uint2*>(columns), row,
+            ALLOW_ORDER ? histogram : nullptr);
+        return true;
+    }
+    if (total <= 2048u) {
+        static_assert(sizeof(StreamingHistogram<THREADS>) >= (4100u + 64u) * sizeof(unsigned));
+        sample_select_direct<THREADS, Index, 2048, false, true, false, true, ALLOW_ORDER, ALLOW_ORDER>(
+            a, state, total, reinterpret_cast<const uint2*>(columns), row,
+            ALLOW_ORDER ? histogram : nullptr);
+        return true;
+    }
     unsigned lo = 0xffffffffu, hi = 0u;
-    for (unsigned i = t; i < total; i += THREADS) { const unsigned k = ordered_key_from_bits(scores[columns[i]]); lo = min(lo, k); hi = max(hi, k); }
+    for (unsigned i = t; i < total; i += THREADS) { const unsigned k = stream_key_from_bits(scores[columns[i]], det); lo = min(lo, k); hi = max(hi, k); }
     lo = __reduce_min_sync(0xffffffffu, lo); hi = __reduce_max_sync(0xffffffffu, hi);
     if (lane == 0) { min_warps[warp] = lo; warps[warp] = hi; }
     if (t == 0) greater = equal = 0u;
@@ -1239,96 +2060,160 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
         for (unsigned i = t; i < BINS; i += THREADS) histogram[i] = 0u;
         __syncthreads();
         for (unsigned i = t; i < total; i += THREADS) {
-            const unsigned key = ordered_key_from_bits(scores[columns[i]]);
+            const unsigned key = stream_key_from_bits(scores[columns[i]], det);
             if ((key & mask) == prefix) atomicAdd(histogram + ((key >> shift) & 255u), 1u);
         }
         __syncthreads(); select_hist<THREADS, BINS>(rank_view, remain);
         remain -= above; prefix |= threshold << shift; mask |= 255u << shift; whole = remain == tied; __syncthreads();
     }
+    unsigned max_tie_col = 0xffffffffu;
+    if (det && !whole && remain > 0u) {
+        const int first_tie_shift = (length > 65536u) ? 16 : ((length > 256u) ? 8 : 0);
+        unsigned inv_idx_prefix = (first_tie_shift < 16 ? 0xff0000u : 0u) | (first_tie_shift < 8 ? 0x00ff00u : 0u);
+        unsigned inv_idx_mask = inv_idx_prefix, tie_rem = remain;
+        for (int shift = first_tie_shift; shift >= 0; shift -= 8) {
+            for (unsigned i = t; i < BINS; i += THREADS) histogram[i] = 0u;
+            __syncthreads();
+            for (unsigned i = t; i < total; i += THREADS) {
+                const unsigned col = columns[i];
+                const unsigned key = stream_key_from_bits(scores[col], true) & mask;
+                const unsigned inv_col = (~col) & 0xffffffu;
+                if (key == prefix && (inv_col & inv_idx_mask) == inv_idx_prefix) {
+                    atomicAdd(histogram + ((inv_col >> shift) & 255u), 1u);
+                }
+            }
+            __syncthreads();
+            select_hist<THREADS, BINS>(rank_view, tie_rem);
+            tie_rem -= above;
+            inv_idx_prefix |= threshold << shift;
+            inv_idx_mask |= 255u << shift;
+            __syncthreads();
+            if (tie_rem == tied) break;
+        }
+        max_tie_col = (~inv_idx_prefix) & 0xffffffu;
+    }
+    if constexpr (ALLOW_ORDER) {
+        // Reuse the disjoint tail of `histogram[BINS..4095]` (`columns + COLLECT_CAP`, 16-byte aligned,
+        // 552 words) as `sel_smallk`, adding 0 bytes of static SMEM to `stream_exact_*_increase`!
+        unsigned* sel_smallk = columns + COLLECT_CAP;
+        if (a.topk <= SMALLK_MAX) {
+            for (unsigned base_i = 0; base_i < total; base_i += THREADS) {
+                const unsigned i = base_i + t, col = i < total ? columns[i] : 0u;
+                const unsigned key = i < total ? (stream_key_from_bits(scores[col], det) & mask) : 0u;
+                const bool is_gt = i < total && (key > prefix || (det && !whole && key == prefix && col <= max_tie_col));
+                const bool is_eq = i < total && !(det && !whole) && key == prefix;
+                if (!__any_sync(0xffffffffu, is_gt || is_eq)) continue;
+                const uint2 slot = reserve_vector(&greater, &equal, unsigned(is_gt), unsigned(is_eq));
+                if (is_gt) sel_smallk[slot.x] = col;
+                if (is_eq && (whole || slot.y < remain)) sel_smallk[a.topk - remain + slot.y] = col;
+            }
+            __syncthreads();
+            if (sort_indices_cub_to_output<THREADS, Index, false>(
+                    histogram, sel_smallk, a.topk, out, offset, length)) {
+                return true;
+            }
+            const unsigned* sorted = topk_select_fp32::sort_indices_fast_smem<THREADS, true>(
+                sel_smallk, columns, histogram, a.topk, length);
+            topk_select_fp32::store_sorted_indices_vec4<THREADS, Index>(sorted, a.topk, out, offset);
+            return true;
+        }
+    }
     for (unsigned base_i = 0; base_i < total; base_i += THREADS) {
         const unsigned i = base_i + t, col = i < total ? columns[i] : 0u;
-        const unsigned key = i < total ? (ordered_key_from_bits(scores[col]) & mask) : 0u;
-        const bool is_gt = i < total && key > prefix, is_eq = i < total && key == prefix;
+        const unsigned key = i < total ? (stream_key_from_bits(scores[col], det) & mask) : 0u;
+        const bool is_gt = i < total && (key > prefix || (det && !whole && key == prefix && col <= max_tie_col));
+        const bool is_eq = i < total && !(det && !whole) && key == prefix;
         if (!__any_sync(0xffffffffu, is_gt || is_eq)) continue;
         const uint2 slot = reserve_vector(&greater, &equal, unsigned(is_gt), unsigned(is_eq));
         if (is_gt) out[slot.x] = Index(col) + offset;
         if (is_eq && (whole || slot.y < remain)) out[a.topk - remain + slot.y] = Index(col) + offset;
     }
+    if constexpr (ALLOW_ORDER) {
+        sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, state);
+    }
     return true;
 }
 
-template <uint32_t THREADS, typename Index>
+template <uint32_t THREADS, typename Index, bool FIXED_INCREASE = false, bool DECODE = true>
 __device__ __forceinline__ void stream_exact_midwidth(TopkSelectArgs a) {
     if (a.ppu_workspace && threadIdx.x == 0) static_cast<unsigned*>(a.ppu_workspace)[blockIdx.x] = 0u;
     const uint32_t row = blockIdx.x;
-    const int length = a.end_ptr[row];
-    if (length < 0 || unsigned(length) > a.vocab_size) {
-        if (threadIdx.x == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-        return;
-    }
-    if (unsigned(length) <= a.topk) {
+    const unsigned length = topk_select_fp32::resolve_row_length<DECODE>(a, row);
+    if (length <= a.topk) {
         const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
         auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
-        bool lane_nan = false;
-        const bool aligned = (reinterpret_cast<uintptr_t>(scores) & 15u) == 0u;
-        const unsigned vec_end = aligned ? (unsigned(length) & ~3u) : 0u;
-        for (unsigned col = threadIdx.x * 4u; col < vec_end; col += THREADS * 4u) {
-            const uint4 v = *reinterpret_cast<const uint4*>(scores + col);
-            lane_nan |= is_nan_bits(v.x) | is_nan_bits(v.y) | is_nan_bits(v.z) | is_nan_bits(v.w);
-        }
-        for (unsigned col = vec_end + threadIdx.x; col < unsigned(length); col += THREADS)
-            lane_nan |= is_nan_bits(scores[col]);
-        if (__syncthreads_or(lane_nan)) {
-            if (threadIdx.x == 0) {
-                if (a.abort_when_nan_found) assert(false && "DeepSelect PPU: NaN found");
-                else out[0] = 0x3f3f3f3f;
-            }
-        } else {
-            const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-            write_short_indices<Index, THREADS>(out, a.topk, unsigned(length), offset, a.idx_oob_fill_value);
-        }
+        const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
+        emit_short_row_cta<THREADS, Index, DECODE>(a, scores, out, length, offset);
         return;
     }
-    __shared__ union { Shared<THREADS> state; StreamingHistogram<THREADS> histogram; } work;
-    if (length > int(a.topk) && try_stream_smallk_1pass<THREADS, Index>(a, unsigned(length), work.state, work.histogram.hist, row)) return;
-    streaming_exact<THREADS, Index, true, false, false, false, true>(a, work.state, work.histogram);
+    if constexpr (FIXED_INCREASE) {
+        __shared__ union { IncreaseState<THREADS> inc; StreamingHistogram<THREADS> histogram; } work;
+        if (try_stream_smallk_1pass<THREADS, Index, true, DECODE>(a, length, work.inc.s, work.histogram.hist, row)) return;
+        streaming_exact_increase<THREADS, Index>(a, work.inc, work.histogram);
+    } else {
+        __shared__ union { IncreaseState<THREADS> inc; StreamingHistogram<THREADS> histogram; } work;
+        if (try_stream_smallk_1pass<THREADS, Index, false, DECODE>(a, length, work.inc.s, work.histogram.hist, row)) return;
+        streaming_exact_fast<THREADS, Index, DECODE>(a, work.inc.s, work.histogram, row, work.inc.gt_buf, length);
+    }
 }
 }  // namespace detail
 
-template <uint32_t THREADS, typename Index>
-__global__ __launch_bounds__(THREADS, 1) void exact_topk(TopkSelectArgs a) { detail::exact_topk<THREADS, Index>(a); }
+template <uint32_t THREADS, typename Index, bool DET_MODE = true>
+__global__ __launch_bounds__(THREADS, 1) void exact_topk(TopkSelectArgs a) { detail::exact_topk<THREADS, Index, DET_MODE>(a); }
 
-template <typename Index, ExactShortSpec Spec>
+template <typename Index, ExactShortSpec Spec, bool DET_MODE = true>
 __global__ __launch_bounds__(Spec.threads, 1) void exact_short_subset(TopkSelectArgs a, uint32_t bounds) {
-    detail::exact_short_subset<Spec.threads, Index>(a, bounds);
+    detail::exact_short_subset<Spec.threads, Index, DET_MODE>(a, bounds);
 }
 
 template <typename Index, ExactLongSpec Spec>
 __global__ __launch_bounds__(Spec.threads, 1)
 void stream_exact_long_subset(TopkSelectArgs a, uint32_t first_length) {
     constexpr auto THREADS = Spec.threads;
-    using Shared = detail::Shared<THREADS>;
+    using IncreaseState = detail::IncreaseState<THREADS>;
     using StreamingHistogram = detail::StreamingHistogram<THREADS>;
     if (a.ppu_workspace && threadIdx.x == 0) static_cast<unsigned*>(a.ppu_workspace)[blockIdx.x] = 0u;
-    const int end = a.end_ptr ? a.end_ptr[blockIdx.x] : int(a.vocab_size);
-    if (!valid_row_length(end, a.vocab_size)) return;
-    if (!RowLengthWindow{first_length, UINT32_MAX}.contains(unsigned(end))) return;
-    __shared__ union { Shared state; StreamingHistogram coarse_hist; } work;
-    if (end <= int(a.topk) || unsigned(end) > a.vocab_size) {
-        detail::exact_body<THREADS, Index>(a, work.state);
+    const unsigned len = topk_select_fp32::resolve_row_length(a, blockIdx.x);
+    if (!RowLengthWindow{first_length, UINT32_MAX}.contains(len)) return;
+    __shared__ union { IncreaseState inc; StreamingHistogram coarse_hist; } work;
+    if (len <= a.topk) {
+        detail::exact_body<THREADS, Index, false>(a, work.inc.s);
         return;
     }
-    if (detail::try_stream_smallk_1pass<THREADS, Index>(a, unsigned(end), work.state, work.coarse_hist.hist)) return;
-    detail::streaming_exact<THREADS, Index, true, false, false, false, true>(
-        a, work.state, work.coarse_hist);
+    if (detail::try_stream_smallk_1pass<THREADS, Index, false>(a, len, work.inc.s, work.coarse_hist.hist)) return;
+    detail::streaming_exact_fast<THREADS, Index>(
+        a, work.inc.s, work.coarse_hist, blockIdx.x, work.inc.gt_buf, len);
 }
 
-template <uint32_t THREADS, typename Index>
+template <typename Index, ExactLongSpec Spec>
+__global__ __launch_bounds__(Spec.threads, 1)
+void stream_exact_long_subset_increase(TopkSelectArgs a, uint32_t first_length) {
+    constexpr auto THREADS = Spec.threads;
+    using IncreaseState = detail::IncreaseState<THREADS>;
+    using StreamingHistogram = detail::StreamingHistogram<THREADS>;
+    if (a.ppu_workspace && threadIdx.x == 0) static_cast<unsigned*>(a.ppu_workspace)[blockIdx.x] = 0u;
+    const unsigned len = topk_select_fp32::resolve_row_length(a, blockIdx.x);
+    if (!RowLengthWindow{first_length, UINT32_MAX}.contains(len)) return;
+    __shared__ union { IncreaseState inc; StreamingHistogram coarse_hist; } work;
+    if (len <= a.topk) {
+        detail::exact_body<THREADS, Index, true>(a, work.inc.s);
+        return;
+    }
+    if (detail::try_stream_smallk_1pass<THREADS, Index, true>(a, len, work.inc.s, work.coarse_hist.hist)) return;
+    detail::streaming_exact_increase<THREADS, Index>(a, work.inc, work.coarse_hist);
+}
+
+template <uint32_t THREADS, typename Index, bool DECODE = true>
 __global__ __launch_bounds__(THREADS, 1) void stream_exact_midwidth(TopkSelectArgs a) {
-    detail::stream_exact_midwidth<THREADS, Index>(a);
+    detail::stream_exact_midwidth<THREADS, Index, false, DECODE>(a);
 }
 
 template <uint32_t THREADS, typename Index>
+__global__ __launch_bounds__(THREADS, 1) void stream_exact_midwidth_increase(TopkSelectArgs a) {
+    detail::stream_exact_midwidth<THREADS, Index, true>(a);
+}
+
+template <uint32_t THREADS, typename Index, bool DET_MODE = true>
 __global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2) void stream_exact_overflow_refine(TopkSelectArgs a) {
     const auto* flags = static_cast<const unsigned*>(a.ppu_workspace);
     const unsigned t = threadIdx.x, lane = t & 31u;
@@ -1348,11 +2233,11 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(THREADS, 2) void stream_exact_overflow_refine(
                 const unsigned row = r0 + bit;
                 const unsigned* m = flags + a.batch_size + uint64_t(row) * 4u;
                 const uint2 bounds{m[0], m[1]}; const unsigned population = m[2], remaining = m[3];
-                const unsigned len = a.end_ptr ? unsigned(a.end_ptr[row]) : a.vocab_size;
+                const unsigned len = topk_select_fp32::resolve_row_length(a, row);
                 const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
                 auto* out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
                 const int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
-                detail::finish_overflow_12bit<THREADS, Index>(a, work.s, work.hist, work.pairs, sm_write, sm_count, sm_min, sm_max, scores, out, len, offset, bounds, population, remaining, row);
+                detail::finish_overflow_12bit<THREADS, Index, DET_MODE>(a, work.s, work.hist, work.pairs, sm_write, sm_count, sm_min, sm_max, scores, out, len, offset, bounds, population, remaining, row);
                 __syncthreads();
             }
             ++ovf_idx;

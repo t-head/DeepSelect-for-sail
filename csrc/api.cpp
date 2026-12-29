@@ -157,7 +157,6 @@ static void dispatch_fp32(TopkSelectArgs args, const torch::Tensor &input,
                           torch::Tensor &output_index, const topk_select_fp32::ArchPolicy& policy) {
     const TensorRows scores(input), lengths(end), offsets(offset);
     const TensorRows indices(output_index), values(output_value);
-    TORCH_CHECK(!indices.overlaps(values), "output_index and output_value rows overlap");
     auto stage_output = [&](const torch::Tensor &out, const TensorRows &rows,
                             void *&ptr, uint64_t &stride) -> torch::Tensor {
         if (!rows.overlaps(scores) && !rows.overlaps(lengths) && !rows.overlaps(offsets)) return {};
@@ -186,6 +185,10 @@ static void dispatch_fp32(TopkSelectArgs args, const torch::Tensor &input,
     if (value_buffer.defined()) output_value->copy_(value_buffer);
 }
 
+static void check_topk_mode(int mode) {
+    TORCH_CHECK(mode == 0 || mode == 1, "mode must be 0 (fast) or 1 (increase)");
+}
+
 void topk(
     torch::Tensor &input,
     int topk,
@@ -199,9 +202,13 @@ void topk(
     int idx_oob_fill_value,
     float value_oob_fill_value,
     bool return_value,
-    bool abort_when_nan_found
+    bool abort_when_nan_found,
+    int mode = 0
 ) {
     const bool is_fp32 = input.scalar_type() == at::kFloat;
+    check_topk_mode(mode);
+    TORCH_CHECK(is_fp32 || mode == 0,
+                "Only float32 inputs support mode='increase'");
     TORCH_CHECK(input.dim() == 2, "input must have two dimensions");
     int64_t batch_size = input.size(0);
     int64_t vocab_size = input.size(1);
@@ -293,7 +300,9 @@ void topk(
         (uint64_t)output_index.stride(0),
 
         sorted_value, sorted_index, return_value,
-        idx_oob_fill_value, value_oob_fill_value, abort_when_nan_found
+        idx_oob_fill_value, value_oob_fill_value, abort_when_nan_found,
+        static_cast<uint8_t>(mode),
+        0
     };
     const bool supports_unaligned_rows = is_fp32 && output_index_t == at::kInt &&
         vocab_size < MAX_VOCAB_SIZE && input.stride(0) >= vocab_size &&
@@ -309,10 +318,23 @@ void topk(
     TORCH_CHECK(output_index_t == at::kInt || output_index_t == at::kLong,
                 "output_idx dtype must be torch.int32 or torch.int64");
     if (batch_size == 0) return;
+    if (output_value) {
+        TORCH_CHECK(!TensorRows(output_index).overlaps(TensorRows(*output_value)),
+                    "output_index and output_value rows overlap");
+    }
     if (is_fp32) {
         dispatch_fp32(args, input, end, output_idx_offset, output_value, output_index, device_state.policy);
         return;
     }
+
+    // BF16 writes directly to the caller's buffers. FP32 stages overlapping outputs.
+    const TensorRows scores(input), lengths(end), offsets(output_idx_offset);
+    const auto check_disjoint = [&](const TensorRows& rows) {
+        TORCH_CHECK(!rows.overlaps(scores) && !rows.overlaps(lengths) && !rows.overlaps(offsets),
+                    "BF16 outputs must not overlap input, end or output_idx_offset");
+    };
+    check_disjoint(TensorRows(output_index));
+    if (output_value) check_disjoint(TensorRows(*output_value));
 
     torch::Tensor cooperative_workspace;
     if (device_state.properties.cooperativeLaunch && wants_workspace(args, false, output_index_t))
@@ -357,9 +379,92 @@ static bool paged_output_overlaps(const torch::Tensor &out, const torch::Tensor 
     return false;
 }
 
+static void topk_decode(
+    torch::Tensor &input,
+    torch::Tensor &seq_lens,
+    int topk,
+    int next_n,
+    torch::Tensor &output_index,
+    int idx_oob_fill_value,
+    bool abort_when_nan_found,
+    int mode = 1
+) {
+    check_topk_mode(mode);
+    TORCH_CHECK(input.scalar_type() == at::kFloat,
+                "topk_decode only supports torch.float32 logits in this version");
+    TORCH_CHECK(input.dim() == 2, "logits must have two dimensions");
+    const int64_t batch_size = input.size(0);
+    const int64_t vocab_size = input.size(1);
+    TORCH_CHECK(vocab_size < MAX_VOCAB_SIZE, "vocab_size must be < 2^23");
+    TORCH_CHECK(topk == 512 || topk == 1024 || topk == 2048,
+                "topk_decode topk must be 512, 1024, or 2048");
+    TORCH_CHECK(next_n >= 1 && next_n <= std::numeric_limits<uint16_t>::max(),
+                "next_n must be in [1, 65535]");
+    TORCH_CHECK((uint64_t)batch_size <= std::numeric_limits<uint32_t>::max(),
+                "batch size exceeds uint32 capacity");
+    TORCH_CHECK(batch_size % next_n == 0,
+                "logits.shape[0] must be divisible by next_n");
+    const int64_t num_requests = batch_size / next_n;
+
+    KU_CHECK_DEVICE(input);
+    TORCH_CHECK(seq_lens.device() == input.device() && seq_lens.scalar_type() == at::kInt &&
+                seq_lens.dim() == 1 && seq_lens.is_contiguous() && seq_lens.numel() == num_requests,
+                "seq_lens must be a contiguous 1D int32 tensor on logits device with numel * next_n == logits.shape[0]");
+    TORCH_CHECK(output_index.device() == input.device() && output_index.scalar_type() == at::kInt &&
+                output_index.dim() == 2 && output_index.size(0) == batch_size && output_index.size(1) == topk,
+                "output_index must be an int32 [BS, K] tensor on logits device");
+    KU_CHECK_LAST_DIM_CONTIGUOUS(input);
+    KU_CHECK_LAST_DIM_CONTIGUOUS(output_index);
+    TORCH_CHECK(batch_size <= 1 || output_index.stride(0) >= topk, "output_index rows overlap");
+    TORCH_CHECK(input.stride(0) >= vocab_size, "logits.stride(0) must be >= logits.shape[1]");
+    constexpr uint64_t input_elem_align = INPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(float);
+    TORCH_CHECK((uint64_t)input.stride(0) % input_elem_align == 0,
+                "logits.stride(0) must be a multiple of 256 elements (1024 bytes)");
+    constexpr uint64_t output_elem_align = OUTPUT_STRIDE_ALIGNMENT_REQUIREMENT / sizeof(int32_t);
+    TORCH_CHECK((uint64_t)output_index.stride(0) % output_elem_align == 0,
+                "output_index.stride(0) must be a multiple of 8 elements (32 bytes)");
+
+    if (batch_size == 0) return;
+
+    const uint8_t flags = static_cast<uint8_t>(mode) | DET_DECODE_FLAGS;
+    TopkSelectArgs args = {
+        (uint32_t)batch_size,
+        (uint32_t)vocab_size,
+        (uint32_t)topk,
+        0,
+
+        input.data_ptr(),
+        nullptr,
+        output_index.data_ptr(),
+        seq_lens.data_ptr<int32_t>(),
+        nullptr,
+
+        (uint64_t)input.stride(0),
+        0,
+        (uint64_t)output_index.stride(0),
+
+        false, false, false,
+        idx_oob_fill_value, -std::numeric_limits<float>::infinity(), abort_when_nan_found,
+        flags,
+        static_cast<uint16_t>(next_n)
+    };
+
+    c10::cuda::CUDAGuard input_device_guard(input.device());
+    const auto device = input.get_device();
+    const auto& device_state = validated_ppu(device);
+    device_state.configure(args);
+    args.stream = reinterpret_cast<hggcStream_t>(c10::cuda::getCurrentCUDAStream(device).stream());
+
+    c10::optional<torch::Tensor> end_opt = seq_lens;
+    c10::optional<torch::Tensor> none_opt = c10::nullopt;
+    dispatch_fp32(args, input, end_opt, none_opt, none_opt, output_index, device_state.policy);
+}
+
 static void topk_page_transform(torch::Tensor input, int64_t k, torch::Tensor pages, int64_t page_size,
                                 c10::optional<torch::Tensor> end, bool sorted_index, torch::Tensor out,
-                                int32_t fill, bool abort_nan) {
+                                int32_t fill, bool abort_nan, int mode = 0) {
+    TORCH_CHECK(mode == 0,
+                "topk_page_transform only supports mode='fast' (0) in this version");
     TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kBFloat16 && input.dim() == 2 && input.stride(1) == 1,
                 "expected BF16 scores with contiguous columns on PPU");
     const auto rows = input.size(0), width = input.size(1);
@@ -488,8 +593,22 @@ std::pair<uint32_t, uint32_t> get_alignment_requirement() {
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("topk", &topk);
-    m.def("topk_page_transform", &topk_page_transform);
+    m.def("topk", &topk,
+          py::arg("input"), py::arg("topk"), py::arg("begin"), py::arg("end"),
+          py::arg("sorted_value"), py::arg("sorted_index"),
+          py::arg("output_value"), py::arg("output_index"),
+          py::arg("output_idx_offset"), py::arg("idx_oob_fill_value"),
+          py::arg("value_oob_fill_value"), py::arg("return_value"),
+          py::arg("abort_when_nan_found"), py::arg("mode") = 0);
+    m.def("topk_decode", &topk_decode,
+          py::arg("input"), py::arg("seq_lens"), py::arg("topk"), py::arg("next_n"),
+          py::arg("output_index"), py::arg("idx_oob_fill_value"),
+          py::arg("abort_when_nan_found"), py::arg("mode") = 1);
+    m.def("topk_page_transform", &topk_page_transform,
+          py::arg("input"), py::arg("topk"), py::arg("page_table"), py::arg("page_size"),
+          py::arg("end"), py::arg("sorted_index"), py::arg("output_idx"),
+          py::arg("idx_oob_fill_value"), py::arg("abort_when_nan_found"),
+          py::arg("mode") = 0);
     m.def("topk_fp16", &topk_fp16);
     m.def("get_alignment_requirement", &get_alignment_requirement);
 }

@@ -37,6 +37,21 @@ _, indices = deep_select.topk(scores, 512, indices_type=torch.int32, return_valu
 
 Pass a two-dimensional BF16 or FP32 score tensor with a contiguous last dimension and a row stride aligned to `deep_select.get_stride_requirement()[0]` bytes. Certain FP32 calls with `k=512` also support unaligned row strides. The call returns TopK positions for each row. Valid values of `k` range from 1 to 4096. Use the optional `end` argument to specify the valid length of each row. See the [Python API](deep_select/interface.py) for all parameters.
 
+FP32 `topk` clamps each signed `end` to `[0, input.size(1)]`.
+The default `mode="fast"` allows arbitrary ties.
+Only FP32 supports `mode="increase"`. It prefers
+the smallest logical indices at the cutoff, treats signed zeros as equal,
+and returns results in increasing index order. With `sorted=True` it sorts
+by descending score and then ascending index. BF16 TopK and paged TopK
+support only `fast`. Preallocated `output_val` and `output_idx` must be
+disjoint. BF16 outputs must also be disjoint from all inputs.
+
+For FP32 MTP decode, call `topk_decode(logits, seq_lens, topk, next_n)`.
+It defaults to `increase` and returns int32 indices. Pass Python integers
+or single-element CPU integer tensors for the two static parameters.
+Use a contiguous int32 device vector for `seq_lens`, with one entry per
+group of `next_n` rows. Its contents can change between graph replays.
+
 For BF16 paged decode, `topk_page_transform()` maps the selected positions directly to physical KV slots.
 
 ```python

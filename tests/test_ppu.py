@@ -6,7 +6,10 @@ import traceback
 import torch
 
 import deep_select
-from lib import TestParam, Testcase, call_topk, check_result, check_workspace_oom, generate_testcase
+from lib import (
+    TestParam, Testcase, call_topk, check_decode_result, check_result,
+    check_workspace_oom, generate_testcase,
+)
 
 
 @dataclass
@@ -17,7 +20,7 @@ class Case:
     quick: bool = False
 
 
-def build_cases(quick=False, dtype=torch.bfloat16):
+def build_cases(quick=False, dtype=torch.bfloat16, mode="fast"):
     cases = []
 
     def add(label, batch, width, k, variant=0, distribution="normal",
@@ -38,13 +41,14 @@ def build_cases(quick=False, dtype=torch.bfloat16):
             value_oob_fill_value=-17.0,
             seed=890000 + len(cases),
             sorted_value=sorted_value,
+            mode=mode,
         )
         name = (
             f"{label}/b{batch}/n{width}/k{k}"
             f"/i{p.out_idx_dtype.itemsize * 8}"
             f"/si{int(p.sorted_index)}/rv{int(p.return_value)}"
             f"/end{int(end)}/off{int(offset)}"
-        ) + ("/sv1" if sorted_value else "")
+        ) + ("/sv1" if sorted_value else "") + (f"/m_{mode}" if mode != "fast" else "")
         cases.append(Case(name, p, kind, quick))
         # As upstream, FP32 also covers value-sorted output wherever values are returned without index sorting.
         if dtype == torch.float32 and p.return_value and not p.sorted_index and not sorted_value:
@@ -254,6 +258,7 @@ def check_preallocated_reuse(p):
             idx_oob_fill_value=p.idx_oob_fill_value,
             value_oob_fill_value=p.value_oob_fill_value,
             return_value=return_value, abort_when_nan_found=False,
+            mode=p.mode,
         )
         if indices.data_ptr() != output_idx.data_ptr():
             raise AssertionError("preallocated output_idx storage was not reused")
@@ -302,20 +307,196 @@ def run_case(case):
 
 
 @torch.inference_mode()
-def run_stream_checks(dtype):
+def check_fp32_mode_contracts(mode):
+    # Signed-zero tie-breaking and smallest positive subnormal at the cutoff.
+    x = torch.full((1, 1024), -1.0, dtype=torch.float32)
+    x[0, :6] = torch.tensor([-0.0, 0.0, 1.0, 1.0, 0.0, 1.0e-45], dtype=torch.float32)
+    for sorted_value in (False, True):
+        p = TestParam(1, 1024, 5, 0, return_value=True, dtype=torch.float32,
+                      out_idx_dtype=torch.int64, sorted_value=sorted_value, mode=mode)
+        data = Testcase(x, None, None)
+        v, i = call_topk(p, data)
+        check_result(p, data, (v, i))
+        if mode == "increase":
+            expected = [2, 3, 5, 0, 1] if sorted_value else [0, 1, 2, 3, 5]
+            assert i.tolist() == [expected], f"unexpected signed-zero order: {i.tolist()}"
+
+    # Mode validation (Python & native) and preallocated output buffer overlap.
+    ones = torch.ones((1, 1024), dtype=torch.float32)
+    seq = torch.full((1,), 1024, dtype=torch.int32)
+    pages = torch.arange(16, dtype=torch.int32).view(1, -1)
+    for bad in ("steady", "steady_raw", "increase_raw", "unknown", 1, None):
+        for fn in (
+            lambda: deep_select.topk(ones, 512, mode=bad),
+            lambda: deep_select.topk_decode(ones, seq, 512, mode=bad),
+            lambda: deep_select.topk_page_transform(ones.bfloat16(), 512, page_table=pages, page_size=64, end=seq, mode=bad),
+        ):
+            try:
+                fn()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected ValueError for mode={bad!r}")
+    for dtype in (torch.bfloat16, torch.float16):
+        for fn in (
+            lambda: deep_select.topk(ones.to(dtype), 512, mode="increase"),
+            lambda: deep_select.topk_decode(ones.to(dtype), seq, 512, mode="increase"),
+        ):
+            try:
+                fn()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected ValueError for mode='increase' on {dtype}")
+    try:
+        deep_select.topk_page_transform(ones.bfloat16(), 512, page_table=pages, page_size=64, end=seq, mode="increase")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for paged mode='increase'")
+
+    from deep_select import deep_select_ppu as native
+    out1 = torch.empty((1, 512), dtype=torch.int32)
+    for bad_int in (-1, 2, 3, 8):
+        for fn in (
+            lambda: native.topk(ones, 512, None, seq, False, False, None, out1, None, -1, -torch.inf, False, False, bad_int),
+            lambda: native.topk_decode(ones, seq, 512, 1, out1, -1, False, bad_int),
+        ):
+            try:
+                fn()
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError(f"expected RuntimeError for native mode={bad_int}")
+    for fn in (
+        lambda: native.topk(ones.bfloat16(), 512, None, seq, False, False, None, out1, None, -1, -torch.inf, False, False, 1),
+        lambda: native.topk_decode(ones.bfloat16(), seq, 512, 1, out1, -1, False, 1),
+        lambda: native.topk_page_transform(ones.bfloat16(), 512, out1, 64, seq, False, out1, -1, False, 1),
+    ):
+        try:
+            fn()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected RuntimeError for unsupported native mode=1")
+
+    # Clamped signed end values across register/stream/cooperative/value routes.
+    for b, n, k, values in ((2, 65536, 512, False), (2, 4096, 2048, False), (4, 22784, 2048, False),
+                            (80, 131072, 2048, False), (36, 24576, 512, False), (2, 65536, 512, True)):
+        ramp = torch.arange(n, dtype=torch.float32).repeat(b, 1)
+        end = torch.tensor([-2147483648, 2147483647], dtype=torch.int32).repeat(b // 2)
+        p = TestParam(b, n, k, 0, return_value=values, dtype=torch.float32,
+                      out_idx_dtype=torch.int32, enable_end_position=True, idx_oob_fill_value=-1,
+                      value_oob_fill_value=float("-inf"), mode=mode)
+        out = torch.full((b, k), -777, dtype=torch.int32)
+        data = Testcase(ramp, end, None)
+        res = call_topk(p, data, output_idx=out)
+        assert res[1].data_ptr() == out.data_ptr()
+        check_result(p, data, res)
+
+    # Preallocated output_val/output_idx overlap rejection and disjoint view reuse.
+    for dtype in (torch.bfloat16, torch.float32):
+        inp = torch.ones((2, 1024), dtype=dtype)
+        idx = torch.empty((2, 512), dtype=torch.int32)
+        try:
+            deep_select.topk(inp, 512, indices_type=torch.int32, output_idx=idx, output_val=idx.view(dtype)[:, :512])
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("expected RuntimeError on overlapping output_idx/output_val")
+        buf = torch.empty((2, 2048), dtype=dtype)
+        val, idx_view = buf[:, :512], buf[:, 1024:].view(torch.int32)[:, :512]
+        v, i = deep_select.topk(inp, 512, indices_type=torch.int32, output_idx=idx_view, output_val=val,
+                                mode=mode if dtype == torch.float32 else "fast")
+        assert v.data_ptr() == val.data_ptr() and (v == 1).all().item() and ((i >= 0) & (i < 1024)).all().item()
+        if dtype == torch.bfloat16:
+            try:
+                deep_select.topk(inp, 512, output_val=inp[:, :512])
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("expected RuntimeError on BF16 input/output overlap")
+
+    # MTP topk_decode contract: cutoff ties, signed-zero buckets, and short/long NaN semantics.
+    for n in (1024, 4096, 8192, 16384, 32768, 65536):
+        dx = torch.zeros((4, n), dtype=torch.float32)
+        dx[:, -3:] = 1.0
+        dseq = torch.tensor([512, n], dtype=torch.int32)
+        dout = deep_select.topk_decode(dx, dseq, 512, 2, mode=mode)
+        check_decode_result(dx, dseq, 512, 2, dout, idx_oob_fill_value=-1, mode=mode)
+
+    gen = torch.Generator(device="cpu").manual_seed(100)
+    rows = torch.randint(-4, 5, (160, 4097), generator=gen, device="cpu").float()
+    rows[:, 1::5] = -0.0
+    rows[:, 3::17] = 0.0
+    rows[::2, -1] = -torch.inf
+    zx = torch.full((160, 32768), -torch.inf, dtype=torch.float32)
+    zx[:, :4097] = rows.to(zx.device)
+    zseq = torch.full((80,), 4097, dtype=torch.int32)
+    zout = deep_select.topk_decode(zx, zseq, 2048, 2, mode=mode)
+    check_decode_result(zx, zseq, 2048, 2, zout, idx_oob_fill_value=-1, mode=mode)
+
+    nx = torch.arange(24576, dtype=torch.float32).repeat(36, 1)
+    nx[:, 0] = torch.nan
+    nseq = torch.full((36,), 24576, dtype=torch.int32)
+    nseq[0] = 512
+    nout = torch.full((36, 512), 77, dtype=torch.int32)
+    deep_select.topk_decode(nx, nseq, 512, mode=mode, output_idx=nout, idx_oob_fill_value=-9)
+    check_decode_result(nx, nseq, 512, 1, nout, idx_oob_fill_value=-9, mode=mode)
+
+    # Multi-CTA split recovery coherency across all 3 recover_split_tail_emit_m2 branches
+    # (emit_ties, population <= RECOVER_PAIR_CAP, population > RECOVER_PAIR_CAP) with dirty reused output_idx.
+    rec_b, rec_n, rec_k = 3, 1048576, 2048
+    rx = torch.full((rec_b, rec_n), -10.0, dtype=torch.float32)
+    rx[0].fill_(1.0)
+    rx[0, torch.arange(32, dtype=torch.int64) * 32768 + 7] = 100.0
+    stripe_cols = torch.arange(26, dtype=torch.int64) * 40000 + 500
+    rx[1, stripe_cols] = 150.0
+    rx[1, 2048:5048] = 10.0 + torch.arange(3000, dtype=torch.float32) * 1e-5
+    rx[2, stripe_cols] = 150.0
+    rx[2, 2048:8048] = 10.0 + torch.arange(6000, dtype=torch.float32) * 1e-5
+    for seg in (0, 200, 400, 600, 800):
+        h = ((seg * 2654435761) >> 16) & 0xffff
+        start = (seg * 1024 + ((h * 1008) >> 16)) & ~3
+        rx[1:, start : start + 16] = 200.0
+    roff = torch.tensor([17, -13, 29], dtype=torch.int32)
+    rp = TestParam(rec_b, rec_n, rec_k, 0, return_value=False, dtype=torch.float32,
+                   out_idx_dtype=torch.int32, enable_output_idx_offset=True, mode=mode)
+    rdata = Testcase(rx, None, roff)
+    rout = torch.empty((rec_b, rec_k), dtype=torch.int32)
+    for poison in (0x7777777, rec_n - 1):
+        rout.fill_(poison)
+        res = call_topk(rp, rdata, output_idx=rout)
+        assert res[1].data_ptr() == rout.data_ptr()
+        check_result(rp, rdata, res)
+    device_module = torch.get_device_module(torch.accelerator.current_accelerator())
+    rstream = device_module.Stream()
+    with device_module.stream(rstream):
+        rgraph = device_module.CUDAGraph()
+        with device_module.graph(rgraph, stream=rstream):
+            call_topk(rp, rdata, output_idx=rout)
+        rout.fill_(0x5555555)
+        rgraph.replay()
+    rstream.synchronize()
+    check_result(rp, rdata, (None, rout))
+    print(f"PASS: fp32 mode={mode} contract and topk_decode checks", flush=True)
+
+
+@torch.inference_mode()
+def run_stream_checks(dtype, mode="fast"):
     device_module = torch.get_device_module(torch.accelerator.current_accelerator())
     stream = device_module.Stream()
     params = [
         TestParam(128, 16384, 512, 290, dtype=dtype,
                   return_value=return_value, enable_end_position=True,
-                  enable_output_idx_offset=True)
+                  enable_output_idx_offset=True, mode=mode)
         for return_value in (False, True)
     ]
     if dtype == torch.float32:
         params.extend(
             TestParam(32, 129280, 1024, 291 + int(sorted_value), dtype=dtype,
                       return_value=True, enable_output_idx_offset=True,
-                      sorted_value=sorted_value)
+                      sorted_value=sorted_value, mode=mode)
             for sorted_value in (False, True)
         )
     for p in params:
@@ -334,9 +515,33 @@ def run_stream_checks(dtype):
                 graph.replay()
             stream.synchronize()
             check_result(p, data, result)
-        print(f"PASS: non-default stream and graph replay dtype={dtype} "
+        print(f"PASS: non-default stream and graph replay dtype={dtype} mode={mode} "
               f"b={p.batch_size} n={p.vocab_size} k={p.topk} "
               f"return_value={p.return_value} sorted_value={p.sorted_value}", flush=True)
+
+    if dtype == torch.float32:
+        dx = torch.arange(1024, dtype=torch.float32).repeat(2, 1)
+        dseq = torch.tensor([1024], dtype=torch.int32)
+        k_cpu, nn_cpu = torch.tensor(512, device="cpu"), torch.tensor(2, device="cpu")
+        for bad_args in ((k_cpu.to(dx.device), 2), (512, nn_cpu.to(dx.device))):
+            try:
+                deep_select.topk_decode(dx, dseq, *bad_args, mode=mode)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("expected ValueError for device scalar in topk_decode")
+        with device_module.stream(stream):
+            dout = deep_select.topk_decode(dx, dseq, 512, 2, mode=mode)
+            dgraph = device_module.CUDAGraph()
+            with device_module.graph(dgraph, stream=stream):
+                deep_select.topk_decode(dx, dseq, k_cpu, nn_cpu, output_idx=dout, mode=mode)
+        for length in (3, 1024, -2147483648):
+            with device_module.stream(stream):
+                dseq.fill_(length)
+                dgraph.replay()
+            stream.synchronize()
+            check_decode_result(dx, dseq, 512, 2, dout, idx_oob_fill_value=-1, mode=mode)
+        print(f"PASS: topk_decode graph replay mode={mode}", flush=True)
     return 0
 
 
@@ -344,13 +549,19 @@ def main():
     parser = argparse.ArgumentParser(description="Bounded BF16 and FP32 DeepSelect correctness regression suite")
     parser.add_argument("--quick", action="store_true", help="Run the small initial regression subset")
     parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--mode", choices=["fast", "increase"], default="fast")
     parser.add_argument("--stream-only", action="store_true", help="Check non-default streams and graph replay")
     args = parser.parse_args()
+    if args.mode == "increase" and args.dtype != "fp32":
+        parser.error("--mode increase requires --dtype fp32")
     torch.set_default_device(torch.accelerator.current_accelerator())
     dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype]
     if args.stream_only:
-        return run_stream_checks(dtype)
-    return run_cases(build_cases(args.quick, dtype))
+        return run_stream_checks(dtype, args.mode)
+    rc = run_cases(build_cases(args.quick, dtype, args.mode))
+    if rc == 0 and dtype == torch.float32:
+        check_fp32_mode_contracts(args.mode)
+    return rc
 
 
 def run_cases(cases, run_to_finish=False):

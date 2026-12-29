@@ -37,6 +37,16 @@ struct Bf16ArchPolicy : Bf16LaunchPolicy {
     static constexpr uint32_t k1024_coop_row_limit(uint32_t units) { return 16 * units / 39; }
 };
 
+struct Fp32ArchPolicy {
+    uint32_t k512_max_vocab = 131072;
+    uint32_t hist_max_vocab = 131072;
+    uint32_t sample_collect_512_min_waves = 4;
+    uint32_t finish_certified_inc_max_waves = 2;
+    bool enable_wide_k512_k1024_indexer = false;
+    bool prefer_single_cta_recover_m2 = false;
+    bool enable_generic_wide_coop = false;
+};
+
 struct ArchPolicy {
     PpuTarget target;
     uint32_t sched_units;
@@ -53,6 +63,7 @@ struct ArchPolicy {
     StreamBand k512_stream_band{};
     StreamBand k2048_stream_band{};
     Bf16ArchPolicy bf16{};
+    Fp32ArchPolicy fp32{};
 
     constexpr uint32_t ctas_per_unit(uint32_t threads) const {
         return max_threads_per_unit / threads;
@@ -84,9 +95,19 @@ inline constexpr ArchPolicy make_arch_policy(PpuTarget target, uint32_t units, u
             policy.k2048_stream_band = {12288, 16384, 7, 8};
             return policy;
         }
-        case PpuTarget::Ppu15:
-            return {target, units, optin_smem, 2048, 32768,
-                    /*use_tuned_indexer=*/true, /*use_tuned_sampler=*/true, /*use_tuned_public=*/true};
+        case PpuTarget::Ppu15: {
+            ArchPolicy policy{target, units, optin_smem, 2048, 32768,
+                              /*use_tuned_indexer=*/true, /*use_tuned_sampler=*/true, /*use_tuned_public=*/true};
+            policy.k512_stream_band = {8192, 8448, 8, 0};
+            policy.fp32.k512_max_vocab = 262144;
+            policy.fp32.hist_max_vocab = 262144;
+            policy.fp32.sample_collect_512_min_waves = 2;
+            policy.fp32.finish_certified_inc_max_waves = 1;
+            policy.fp32.enable_wide_k512_k1024_indexer = true;
+            policy.fp32.prefer_single_cta_recover_m2 = true;
+            policy.fp32.enable_generic_wide_coop = true;
+            return policy;
+        }
         case PpuTarget::Ppu17:
             break;  // Reserved until hardware validation.
     }

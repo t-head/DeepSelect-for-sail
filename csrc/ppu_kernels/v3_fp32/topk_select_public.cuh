@@ -42,13 +42,16 @@ using ::warp_level_exclusive_suffix_sum;
 
 __device__ __forceinline__ void write_public_nan_sentinel(
     const TopkSelectArgs& args, uint32_t row, uint32_t out_index_bytes) {
-    if (threadIdx.x != 0) return;
     if (args.abort_when_nan_found) {
-        kerutils::trap();
-    } else if (out_index_bytes == 8u) {
-        static_cast<int64_t*>(args.output_index)[uint64_t(row) * args.stride_output_index_batch] = 0x3f3f3f3f;
+        if (threadIdx.x == 0) kerutils::trap();
+        return;
+    }
+    if (out_index_bytes == 8u) {
+        auto* out = static_cast<int64_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+        write_nan_sentinel_cta<int64_t>(args, out);
     } else {
-        static_cast<int32_t*>(args.output_index)[uint64_t(row) * args.stride_output_index_batch] = 0x3f3f3f3f;
+        auto* out = static_cast<int32_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+        write_nan_sentinel_cta<int32_t>(args, out);
     }
 }
 
@@ -72,8 +75,6 @@ public:
     static constexpr uint32_t SURVIVOR_BUFS = MAX_TOPK <= 2048 ? 1u : 2u;
     static constexpr uint32_t TARGET_OCCUPANCY = (MAX_TOPK <= 2048 && NUM_THREADS == 512) ? 4u : 2u;
 
-    static constexpr uint32_t PERM_ADD_BASE = 0x22262226u;
-    static constexpr uint32_t PERM_MUL_PRIME = 0xB559EB75u;
     static constexpr uint32_t NUM_RECONSTRUCT_BUCKETS = 256;
 
     using BlockRadixSortT = sail::cub::BlockRadixSort<uint32_t, NUM_THREADS,
@@ -100,60 +101,17 @@ public:
     static_assert(MAX_TOPK + NUM_EXTRA_SLOTS <= 0xFFFFu);
     static_assert(MAX_TOPK + MERGE_EXTRA_SLOTS <= 0xFFFFu);
 
-    static __device__ __forceinline__ uint32_t gcd_u32(uint32_t a, uint32_t b) {
-        #pragma unroll 1
-        while (b != 0u) {
-            const uint32_t t = a % b;
-            a = b;
-            b = t;
-        }
-        return a;
-    }
-
-    static __device__ __forceinline__ uint32_t choose_perm_mul(uint32_t perm_len) {
-        if (perm_len <= 1u) return 1u;
-        uint32_t mul = PERM_MUL_PRIME % perm_len;
-        const uint32_t lo = perm_len >> 3;
-        const uint32_t hi = perm_len - lo;
-        const bool bad_step = (perm_len > 16u) && (mul < lo || mul > hi);
-        if (mul != 0u && !bad_step && gcd_u32(mul, perm_len) == 1u) return mul;
-        // Golden-ratio coprime stride avoids small-step clustering on monotonic inputs (e.g. N=384000).
-        const uint32_t target = max(1u, uint32_t((uint64_t(perm_len) * 2654435769ull) >> 32));
-        #pragma unroll 1
-        for (uint32_t d = 0u; d < perm_len; ++d) {
-            if (target + d < perm_len) {
-                const uint32_t c = target + d;
-                if (gcd_u32(c, perm_len) == 1u) return c;
-            }
-            if (d > 0u && d < target) {
-                const uint32_t c = target - d;
-                if (gcd_u32(c, perm_len) == 1u) return c;
-            }
-        }
-        return 1u;
-    }
-
     struct InputLayout {
-        uint32_t length, num_input_segs, num_perm_segs, num_perm_elems;
-        uint32_t perm_len, perm_mul, perm_reciprocal;
+        uint32_t length, num_input_segs;
 
         __device__ void init(uint32_t n) {
             length = n;
             num_input_segs = (n + NUM_ELEMS_PER_SEG - 1) / NUM_ELEMS_PER_SEG;
-            // When the row exceeds the init window, permute all full 512-element segments
-            // and place the single partial tail segment last so init always holds >= MAX_TOPK valid items.
-            num_perm_segs = num_input_segs > NUM_INIT_SEGS ? (num_input_segs - 1) : 0;
-            num_perm_elems = num_perm_segs * NUM_ELEMS_PER_SEG;
-            perm_len = max(num_perm_segs, 1u);
-            perm_mul = num_perm_segs ? choose_perm_mul(perm_len) : 1u;
-            perm_reciprocal = num_perm_segs ? permutation_reciprocal(perm_len) : 0u;
         }
 
-        __device__ __forceinline__ uint32_t segment_base(uint32_t logical_seg) const {
-            if (!num_perm_segs) return logical_seg * NUM_ELEMS_PER_SEG;
-            if (logical_seg < num_perm_segs)
-                return get_permuted_seg_idx(logical_seg, perm_len, perm_mul, perm_reciprocal) * NUM_ELEMS_PER_SEG;
-            return num_perm_elems;
+        // Linear traversal visits equal-score candidates in increasing segment order.
+        static __device__ __forceinline__ uint32_t segment_base(uint32_t logical_seg) {
+            return logical_seg * NUM_ELEMS_PER_SEG;
         }
     };
 
@@ -179,6 +137,7 @@ public:
         uint32_t global_min;
         uint32_t skip_bytes;
         uint32_t whole_bucket;
+        uint32_t pivot_col;
         InputLayout layout;
     };
     using SharedMemoryPlanFP32 = SharedMemoryPlanBase<NUM_EXTRA_SLOTS>;
@@ -188,26 +147,12 @@ public:
     static_assert(sizeof(SharedMemoryPlanFP32) <= 128 * 1024);
     static_assert(sizeof(MergeSharedMemoryPlanFP32) <= 128 * 1024);
 
-    static __device__ __forceinline__ uint32_t get_permuted_seg_idx(
-        uint32_t linear, uint32_t len, uint32_t mul, uint32_t reciprocal) {
-        uint32_t mixed = linear * mul + PERM_ADD_BASE;
-        uint32_t remainder = mixed - __umulhi(mixed, reciprocal) * len;
-        return remainder >= len ? remainder - len : remainder;
-    }
-
-    static __device__ __forceinline__ uint32_t permutation_reciprocal(uint32_t divisor) {
-        uint32_t quotient = 0, remainder = 0;
-        #pragma unroll 1
-        for (int bit = 31; bit >= 0; --bit) {
-            remainder = (remainder << 1) | 1u;
-            bool take = remainder >= divisor;
-            remainder -= take ? divisor : 0u;
-            quotient = (quotient << 1) | uint32_t(take);
-        }
-        return quotient;
-    }
-
-    struct EqGtPrefix { uint32_t start_pos_in_collector; uint32_t eq_quota; };
+    struct EqGtPrefix {
+        uint32_t start_pos_in_collector;
+        uint32_t eq_quota;
+        uint32_t total_gt;
+        uint32_t total_eq;
+    };
     struct PivotAndQuota { uint32_t pivot_key, start_pos_in_collector, eq_quota; };
 
     template<uint32_t ExtraSlots>
@@ -219,6 +164,7 @@ public:
         if (threadIdx.x == 0u) {
             smem.surv_min = 0xffffffffu;
             smem.surv_max = 0u;
+            smem.pivot_col = 0xffffffffu;
         }
     }
 
@@ -246,13 +192,44 @@ public:
         const uint32_t off_warp_packed = __reduce_add_sync(0xffffffffu, lane_idx < warp_idx ? stored_warp_packed : 0u);
         const uint32_t total_packed = __reduce_add_sync(0xffffffffu, stored_warp_packed);
         const uint32_t num_total_gt = total_packed >> 16;
+        const uint32_t num_total_eq = total_packed & 0xffffu;
         const uint32_t num_total_eq_quota = topk - num_total_gt;
         const uint32_t off_packed = off_warp_packed + off_lane_packed;
         const uint32_t num_gt_before = off_packed >> 16;
         const uint32_t num_eq_before = off_packed & 0xffffu;
         const uint32_t eq_quota = num_total_eq_quota > num_eq_before ? num_total_eq_quota - num_eq_before : 0u;
         const uint32_t start_pos = num_gt_before + min(num_eq_before, num_total_eq_quota);
-        return {start_pos, eq_quota};
+        return {start_pos, eq_quota, num_total_gt, num_total_eq};
+    }
+
+    template<uint32_t ExtraSlots>
+    static __device__ __forceinline__ void find_col_bin_asc(
+        SharedMemoryPlanBase<ExtraSlots>& smem, const uint32_t* histogram, uint32_t rank) {
+        const uint32_t lane = threadIdx.x & 31u;
+        const uint4 lo = reinterpret_cast<const uint4*>(histogram)[lane * 2u];
+        const uint4 hi = reinterpret_cast<const uint4*>(histogram)[lane * 2u + 1u];
+        const uint32_t counts[8]{lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        const uint32_t local_sum = (lo.x + lo.y) + (lo.z + lo.w) + (hi.x + hi.y) + (hi.z + hi.w);
+
+        uint32_t pref[9];
+        pref[0] = warp_level_exclusive_prefix_sum(local_sum);
+        #pragma unroll
+        for (int m = 0; m < 8; ++m) pref[m + 1] = pref[m] + counts[m];
+
+        if (pref[0] < rank && rank <= pref[8]) {
+            uint32_t j = 0u;
+            #pragma unroll
+            for (uint32_t m = 1u; m < 8u; ++m) j += uint32_t(pref[m] < rank);
+            uint32_t b0 = (j & 1u) ? pref[1] : pref[0], b1 = (j & 1u) ? pref[3] : pref[2];
+            uint32_t b2 = (j & 1u) ? pref[5] : pref[4], b3 = (j & 1u) ? pref[7] : pref[6];
+            b0 = (j & 2u) ? b1 : b0;
+            b2 = (j & 2u) ? b3 : b2;
+            const uint32_t pref_j = (j & 4u) ? b2 : b0;
+            if (threadIdx.x < 32u) {
+                smem.reconstruct_pivot_bucket = lane * 8u + j;
+                smem.reconstruct_num_should_select = rank - pref_j;
+            }
+        }
     }
 
     template<uint32_t ExtraSlots>
@@ -366,8 +343,7 @@ public:
     static __device__ __forceinline__ uint32_t load_init_to_incoming(
         SharedMemoryPlanFP32& smem, const uint32_t* input, const InputLayout& layout,
         bool aligned, bool& have_nan) {
-        uint32_t init_elems = min(layout.length, NUM_ELEMS_IN_INIT_WINDOW);
-        if (layout.num_perm_segs) init_elems = NUM_ELEMS_IN_INIT_WINDOW;
+        const uint32_t init_elems = min(layout.length, NUM_ELEMS_IN_INIT_WINDOW);
         #pragma unroll
         for (uint32_t v = 0; v < INIT_VECS_PER_THREAD; ++v) {
             const uint32_t elem_base = (v * NUM_THREADS + threadIdx.x) * 4;
@@ -504,12 +480,12 @@ public:
         return out_count;
     }
 
-    template<bool ALLOW_DIRECT, uint32_t ExtraSlots>
+    template<bool ALLOW_DIRECT, uint32_t ExtraSlots, bool DET_MODE = true>
     static __device__ __forceinline__ uint32_t reconstruct(
         SharedMemoryPlanBase<ExtraSlots>& smem, uint32_t extra, uint32_t k,
         uint32_t& survivor_buf, bool direct_out = false,
         const TopkSelectArgs* direct_args = nullptr, uint32_t direct_row = 0u,
-        uint32_t direct_out_index_bytes = 4u) {
+        uint32_t direct_out_index_bytes = 4u, bool det = false) {
         const uint32_t extra_rounds = (extra + NUM_THREADS - 1u) / NUM_THREADS;
         const uint32_t lane_idx = threadIdx.x & 31u;
 
@@ -612,10 +588,97 @@ public:
         uint32_t out = quotas.start_pos_in_collector, quota = quotas.eq_quota;
         const uint32_t dst_buf = SURVIVOR_BUFS == 1 ? 0u : (survivor_buf ^ 1u);
 
+        uint32_t det_col_cutoff = 0xffffffffu;
+        if constexpr (DET_MODE) {
+            if (det) {
+                auto for_each_pair = [&](const auto& fn) {
+                    if constexpr (SURVIVOR_BUFS == 1) {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < SURV_ITEMS; ++j) fn(surv_keys_reg[j], surv_idx_reg[j]);
+                    } else {
+                        #pragma unroll
+                        for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
+                            const uint32_t slot = threadIdx.x + j * NUM_THREADS;
+                            fn(smem.surviving_keys[survivor_buf][slot], smem.surviving_indices[survivor_buf][slot]);
+                        }
+                    }
+                    for (uint32_t i = threadIdx.x; i < extra; i += NUM_THREADS) {
+                        fn(smem.incoming.keys[i], smem.incoming.indices[i]);
+                    }
+                };
+                const uint32_t needed_eq = k - quotas.total_gt;
+                if (quotas.total_eq > needed_eq) {
+                    uint32_t max_eq_col = 0u;
+                    for_each_pair([&](uint32_t key, uint32_t tidx) {
+                        if (key == pivot_key) max_eq_col = max(max_eq_col, raw_col(tidx));
+                    });
+                    const uint32_t w_mcol = __reduce_max_sync(0xffffffffu, max_eq_col);
+                    if (lane_idx == 0u) smem.warp_stats[threadIdx.x >> 5].x = w_mcol;
+                    __syncthreads();
+                    const uint32_t g_mcol = __reduce_max_sync(
+                        0xffffffffu, lane_idx < NUM_WARPS ? smem.warp_stats[lane_idx].x : 0u);
+                    const uint32_t start_byte = g_mcol >= (1u << 24) ? 0u : 1u;
+                    uint32_t col_prefix = 0u;
+                    uint32_t rem_rank = needed_eq;
+                    #pragma unroll 1
+                    for (uint32_t r = start_byte; r < 4u; ++r) {
+                        if (threadIdx.x < NUM_RECONSTRUCT_BUCKETS / 4) {
+                            reinterpret_cast<uint4*>(smem.hist[0])[threadIdx.x] = uint4{0u, 0u, 0u, 0u};
+                        }
+                        __syncthreads();
+                        const uint32_t shift = (3u - r) * 8u;
+                        for_each_pair([&](uint32_t key, uint32_t tidx) {
+                            if (key == pivot_key) {
+                                const uint32_t c = raw_col(tidx);
+                                if (r == start_byte || (c >> (shift + 8u)) == col_prefix) {
+                                    atomicAdd(smem.hist[0] + ((c >> shift) & 255u), 1u);
+                                }
+                            }
+                        });
+                        __syncthreads();
+                        find_col_bin_asc(smem, smem.hist[0], rem_rank);
+                        __syncthreads();
+                        col_prefix = (col_prefix << 8) | smem.reconstruct_pivot_bucket;
+                        rem_rank = smem.reconstruct_num_should_select;
+                    }
+                    det_col_cutoff = col_prefix;
+                    if (threadIdx.x == 0u) smem.pivot_col = det_col_cutoff;
+                    uint32_t my_sel = 0u;
+                    for_each_pair([&](uint32_t key, uint32_t tidx) {
+                        if (key != INVALID_KEY && (key > pivot_key || (key == pivot_key && raw_col(tidx) <= det_col_cutoff))) {
+                            ++my_sel;
+                        }
+                    });
+                    out = block_prefix<false>(smem.warp_cnt, my_sel).exclusive;
+                } else {
+                    uint32_t max_eq_col = 0u;
+                    for_each_pair([&](uint32_t key, uint32_t tidx) {
+                        if (key == pivot_key) max_eq_col = max(max_eq_col, raw_col(tidx));
+                    });
+                    const uint32_t w_mcol = __reduce_max_sync(0xffffffffu, max_eq_col);
+                    if (lane_idx == 0u) smem.warp_stats[threadIdx.x >> 5].x = w_mcol;
+                    __syncthreads();
+                    const uint32_t g_mcol = __reduce_max_sync(
+                        0xffffffffu, lane_idx < NUM_WARPS ? smem.warp_stats[lane_idx].x : 0u);
+                    if (threadIdx.x == 0u) smem.pivot_col = quotas.total_eq ? g_mcol : 0xffffffffu;
+                }
+            }
+        }
+
+        auto accept_pair = [&](uint32_t key, uint32_t tidx) -> bool {
+            if constexpr (DET_MODE) {
+                if (det) {
+                    return key != INVALID_KEY &&
+                        (key > pivot_key || (key == pivot_key && raw_col(tidx) <= det_col_cutoff));
+                }
+            }
+            return select_key(key, pivot_key, quota);
+        };
+
         if constexpr (ALLOW_DIRECT) {
             if (direct_out) {
                 auto emit_direct = [&](uint32_t key, uint32_t tagged_idx) {
-                    if (select_key(key, pivot_key, quota)) {
+                    if (accept_pair(key, tagged_idx)) {
                         const int64_t val = int64_t(raw_col(tagged_idx)) + direct_offset;
                         if (direct_out_index_bytes == 8u) {
                             (static_cast<int64_t*>(direct_args->output_index) +
@@ -637,17 +700,7 @@ public:
                     }
                 }
                 for (uint32_t i = threadIdx.x; i < extra; i += NUM_THREADS) {
-                    const uint32_t key = smem.incoming.keys[i];
-                    if (select_key(key, pivot_key, quota)) {
-                        const int64_t val = int64_t(raw_col(smem.incoming.indices[i])) + direct_offset;
-                        if (direct_out_index_bytes == 8u) {
-                            (static_cast<int64_t*>(direct_args->output_index) +
-                             uint64_t(direct_row) * direct_args->stride_output_index_batch)[out++] = val;
-                        } else {
-                            (static_cast<int32_t*>(direct_args->output_index) +
-                             uint64_t(direct_row) * direct_args->stride_output_index_batch)[out++] = int32_t(val);
-                        }
-                    }
+                    emit_direct(smem.incoming.keys[i], smem.incoming.indices[i]);
                 }
                 return pivot_key;
             }
@@ -656,7 +709,7 @@ public:
         if constexpr (SURVIVOR_BUFS == 1) {
             #pragma unroll
             for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
-                if (select_key(surv_keys_reg[j], pivot_key, quota)) {
+                if (accept_pair(surv_keys_reg[j], surv_idx_reg[j])) {
                     smem.surviving_keys[0][out] = surv_keys_reg[j];
                     smem.surviving_indices[0][out] = surv_idx_reg[j];
                     ++out;
@@ -667,18 +720,20 @@ public:
             for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
                 const uint32_t slot = threadIdx.x + j * NUM_THREADS;
                 const uint32_t key = smem.surviving_keys[survivor_buf][slot];
-                if (select_key(key, pivot_key, quota)) {
+                const uint32_t tidx = smem.surviving_indices[survivor_buf][slot];
+                if (accept_pair(key, tidx)) {
                     smem.surviving_keys[dst_buf][out] = key;
-                    smem.surviving_indices[dst_buf][out] = smem.surviving_indices[survivor_buf][slot];
+                    smem.surviving_indices[dst_buf][out] = tidx;
                     ++out;
                 }
             }
         }
         for (uint32_t i = threadIdx.x; i < extra; i += NUM_THREADS) {
             const uint32_t key = smem.incoming.keys[i];
-            if (select_key(key, pivot_key, quota)) {
+            const uint32_t tidx = smem.incoming.indices[i];
+            if (accept_pair(key, tidx)) {
                 smem.surviving_keys[dst_buf][out] = key;
-                smem.surviving_indices[dst_buf][out] = smem.incoming.indices[i];
+                smem.surviving_indices[dst_buf][out] = tidx;
                 ++out;
             }
         }
@@ -730,7 +785,7 @@ public:
         }
     }
 
-    template<uint32_t ExtraSlots>
+    template<uint32_t ExtraSlots, bool DET_MODE = true>
     static __device__ __forceinline__ void write_public_outputs(
         SharedMemoryPlanBase<ExtraSlots>& smem, const TopkSelectArgs& args, uint32_t row,
         uint32_t count, uint32_t survivor_buf, uint32_t out_index_bytes) {
@@ -739,7 +794,9 @@ public:
         auto* out_val = args.return_value
             ? static_cast<uint32_t*>(args.output_value) + uint64_t(row) * args.stride_output_value_batch
             : nullptr;
-        if (!args.sorted_value && !args.sorted_index) {
+        constexpr bool det = DET_MODE;
+        const bool sort_idx = args.sorted_index || det;
+        if (!args.sorted_value && !sort_idx) {
             if (out_index_bytes == 8u) {
                 write_unordered_typed<int64_t>(smem, args, row, count, survivor_buf, offset, fill_bits, out_val);
             } else {
@@ -747,30 +804,259 @@ public:
             }
             return;
         }
-        uint32_t keys[SURV_ITEMS], slots[SURV_ITEMS];
         const bool sort_by_value = args.sorted_value;
-        #pragma unroll
-        for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
-            const uint32_t slot = threadIdx.x * SURV_ITEMS + j;
-            if (slot < count) {
-                keys[j] = sort_by_value
-                    ? smem.surviving_keys[survivor_buf][slot]
-                    : ~raw_col(smem.surviving_indices[survivor_buf][slot]);
-            } else {
-                keys[j] = 0u;
+        if constexpr (MAX_TOPK <= 512 && NUM_THREADS == 512 && SURV_ITEMS == 1) {
+            static_assert(ExtraSlots >= 2560u);
+            const uint32_t tid = threadIdx.x;
+            const bool valid = tid < count;
+            if (!sort_by_value && count > 64u && args.vocab_size <= 262144u) {
+                // Straight-line 1-item/thread 10+8 radix sort on (col << 9) | slot inside smem.incoming.
+                const uint32_t lane = tid & 31u, warp = tid >> 5;
+                const uint32_t lm = (1u << lane) - 1u;
+                uint32_t* h0 = smem.incoming.keys;
+                uint32_t* wsum = smem.incoming.keys + 1024u;
+                uint8_t* wh = reinterpret_cast<uint8_t*>(smem.incoming.keys + 1056u);
+                uint32_t* buf1 = smem.incoming.indices;
+                uint16_t* wo16 = reinterpret_cast<uint16_t*>(smem.incoming.indices + 512u);
+                h0[tid] = 0u;
+                h0[tid + 512u] = 0u;
+                reinterpret_cast<uint32_t*>(wh)[tid] = 0u;
+                reinterpret_cast<uint32_t*>(wh)[tid + 512u] = 0u;
+                __syncthreads();
+                const uint32_t col = valid ? raw_col(smem.surviving_indices[survivor_buf][tid]) : 0u;
+                const uint32_t entry = (col << 9) | tid;
+                const uint32_t d0 = col & 1023u;
+                const uint32_t loc0 = valid ? atomicAdd(&h0[d0], 1u) : 0u;
+                __syncthreads();
+                const uint32_t c0 = h0[2u * tid], c1 = h0[2u * tid + 1u], tot0 = c0 + c1;
+                const uint32_t inc0 = warp_level_inclusive_prefix_sum(tot0);
+                if (lane == 31u) wsum[warp] = inc0;
+                __syncthreads();
+                const uint32_t wv0 = lane < 16u ? wsum[lane] : 0u;
+                const uint32_t ex0 = __reduce_add_sync(0xffffffffu, lane < warp ? wv0 : 0u) + inc0 - tot0;
+                h0[2u * tid] = ex0;
+                h0[2u * tid + 1u] = ex0 + c0;
+                __syncthreads();
+                if (valid) buf1[h0[d0] + loc0] = entry;
+                __syncthreads();
+                const uint32_t v1 = valid ? buf1[tid] : 0u;
+                const uint32_t d1 = (v1 >> 19) & 255u;
+                const uint32_t m = __match_any_sync(0xffffffffu, valid ? d1 : 0xffffffffu);
+                const uint32_t eq = valid ? m : 0u;
+                const uint32_t rk = uint32_t(__popc(eq & lm));
+                if (valid && rk == 0u) wh[warp * 256u + d1] = uint8_t(__popc(eq));
+                __syncthreads();
+                uint8_t cs[16];
+                uint32_t tot1 = 0u, inc1 = 0u;
+                if (tid < 256u) {
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < 16u; ++p) { const uint8_t c = wh[p * 256u + tid]; cs[p] = c; tot1 += c; }
+                    inc1 = warp_level_inclusive_prefix_sum(tot1);
+                    if (lane == 31u) wsum[warp] = inc1;
+                }
+                __syncthreads();
+                if (tid < 256u) {
+                    const uint32_t wv1 = lane < 8u ? wsum[lane] : 0u;
+                    uint32_t cur = __reduce_add_sync(0xffffffffu, lane < warp ? wv1 : 0u) + inc1 - tot1;
+                    #pragma unroll
+                    for (uint32_t p = 0u; p < 16u; ++p) { wo16[p * 256u + tid] = uint16_t(cur); cur += cs[p]; }
+                }
+                __syncthreads();
+                if (valid) h0[wo16[warp * 256u + d1] + rk] = v1;
+                __syncthreads();
+                if (tid < args.topk) {
+                    if (tid < count) {
+                        const uint32_t e = h0[tid];
+                        const uint32_t scol = e >> 9;
+                        const uint32_t sslot = e & 511u;
+                        if (out_index_bytes == 8u) {
+                            auto* out_idx = static_cast<int64_t*>(args.output_index)
+                                + uint64_t(row) * args.stride_output_index_batch;
+                            out_idx[tid] = int64_t(scol) + offset;
+                        } else {
+                            auto* out_idx = static_cast<int32_t*>(args.output_index)
+                                + uint64_t(row) * args.stride_output_index_batch;
+                            out_idx[tid] = int32_t(int64_t(scol) + offset);
+                        }
+                        if (out_val) {
+                            out_val[tid] = decode_float_bits(
+                                smem.surviving_keys[survivor_buf][sslot],
+                                smem.surviving_indices[survivor_buf][sslot]);
+                        }
+                    } else {
+                        if (out_index_bytes == 8u) {
+                            auto* out_idx = static_cast<int64_t*>(args.output_index)
+                                + uint64_t(row) * args.stride_output_index_batch;
+                            out_idx[tid] = int64_t(args.idx_oob_fill_value);
+                        } else {
+                            auto* out_idx = static_cast<int32_t*>(args.output_index)
+                                + uint64_t(row) * args.stride_output_index_batch;
+                            out_idx[tid] = int32_t(args.idx_oob_fill_value);
+                        }
+                        if (out_val) out_val[tid] = fill_bits;
+                    }
+                }
+                return;
             }
-            slots[j] = slot;
+            const uint32_t pow2 = (count <= 32u) ? 32u : (1u << (32u - __clz(count - 1u)));
+            uint32_t tidx = valid ? smem.surviving_indices[survivor_buf][tid] : 0x7fffffffu;
+            uint32_t key = valid ? smem.surviving_keys[survivor_buf][tid] : 0u;
+            auto peer_better = [&](uint32_t p_key, uint32_t p_tidx) -> bool {
+                const uint32_t c = raw_col(tidx);
+                const uint32_t pc = raw_col(p_tidx);
+                if (sort_by_value) {
+                    const bool me_v = (tidx != 0x7fffffffu);
+                    const bool p_v = (p_tidx != 0x7fffffffu);
+                    if (me_v != p_v) return p_v;
+                    if (p_key != key) return p_key > key;
+                    return pc < c;
+                }
+                return pc < c;
+            };
+            if (pow2 == 32u) {
+                if (tid < 32u) {
+                    #pragma unroll 1
+                    for (uint32_t size = 2u; size <= 32u; size <<= 1) {
+                        const bool dir_asc = (tid & size) == 0u;
+                        #pragma unroll 1
+                        for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+                            const uint32_t p_key = __shfl_xor_sync(0xffffffffu, key, stride);
+                            const uint32_t p_tidx = __shfl_xor_sync(0xffffffffu, tidx, stride);
+                            const bool want_better = ((tid & stride) == 0u) == dir_asc;
+                            if (want_better ? peer_better(p_key, p_tidx) : !peer_better(p_key, p_tidx)) {
+                                key = p_key;
+                                tidx = p_tidx;
+                            }
+                        }
+                    }
+                }
+            } else {
+                uint32_t sbuf = 0u;
+                #pragma unroll 1
+                for (uint32_t size = 2u; size <= pow2; size <<= 1) {
+                    const bool dir_asc = (tid & size) == 0u;
+                    #pragma unroll 1
+                    for (uint32_t stride = size >> 1; stride > 0u; stride >>= 1) {
+                        uint32_t p_key = 0u, p_tidx = 0x7fffffffu;
+                        if (stride < 32u) {
+                            p_key = __shfl_xor_sync(0xffffffffu, key, stride);
+                            p_tidx = __shfl_xor_sync(0xffffffffu, tidx, stride);
+                        } else {
+                            const uint32_t boff = sbuf * 512u;
+                            if (tid < pow2) {
+                                smem.incoming.keys[boff + tid] = key;
+                                smem.incoming.indices[boff + tid] = tidx;
+                            }
+                            __syncthreads();
+                            if (tid < pow2) {
+                                const uint32_t peer = boff + (tid ^ stride);
+                                p_key = smem.incoming.keys[peer];
+                                p_tidx = smem.incoming.indices[peer];
+                            }
+                            sbuf ^= 1u;
+                        }
+                        if (tid < pow2) {
+                            const bool want_better = ((tid & stride) == 0u) == dir_asc;
+                            if (want_better ? peer_better(p_key, p_tidx) : !peer_better(p_key, p_tidx)) {
+                                key = p_key;
+                                tidx = p_tidx;
+                            }
+                        }
+                    }
+                }
+            }
+            if (tid < args.topk) {
+                if (tid < count) {
+                    const uint32_t col = raw_col(tidx);
+                    if (out_index_bytes == 8u) {
+                        auto* out_idx = static_cast<int64_t*>(args.output_index)
+                            + uint64_t(row) * args.stride_output_index_batch;
+                        out_idx[tid] = int64_t(col) + offset;
+                    } else {
+                        auto* out_idx = static_cast<int32_t*>(args.output_index)
+                            + uint64_t(row) * args.stride_output_index_batch;
+                        out_idx[tid] = int32_t(int64_t(col) + offset);
+                    }
+                    if (out_val) out_val[tid] = decode_float_bits(key, tidx);
+                } else {
+                    if (out_index_bytes == 8u) {
+                        auto* out_idx = static_cast<int64_t*>(args.output_index)
+                            + uint64_t(row) * args.stride_output_index_batch;
+                        out_idx[tid] = int64_t(args.idx_oob_fill_value);
+                    } else {
+                        auto* out_idx = static_cast<int32_t*>(args.output_index)
+                            + uint64_t(row) * args.stride_output_index_batch;
+                        out_idx[tid] = int32_t(args.idx_oob_fill_value);
+                    }
+                    if (out_val) out_val[tid] = fill_bits;
+                }
+            }
+            return;
+        } else {
+        uint32_t keys[SURV_ITEMS], slots[SURV_ITEMS];
+        // Single BlockRadixSortT call site keeps VGPR <= 64 (0 stack spill) across all PublicRowSpec.
+        int stage = 0;
+        #pragma unroll 1
+        while (true) {
+            const bool by_key = (stage == 0) ? sort_by_value : (stage == 2);
+            int end_bit = 32;
+            if (by_key) {
+                #pragma unroll
+                for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
+                    const uint32_t s = (stage == 2) ? slots[j] : (threadIdx.x * SURV_ITEMS + j);
+                    keys[j] = s < count ? smem.surviving_keys[survivor_buf][s] : 0u;
+                    slots[j] = s;
+                }
+            } else {
+                const uint32_t pad_col = args.vocab_size < 0x80000000u ? max(args.vocab_size, 1u) : 0xffffffffu;
+                end_bit = pad_col == 0xffffffffu ? 32 : int(32u - __clz(pad_col));
+                const uint32_t col_mask = end_bit == 32 ? 0xffffffffu : ((1u << end_bit) - 1u);
+                #pragma unroll
+                for (uint32_t j = 0; j < SURV_ITEMS; ++j) {
+                    const uint32_t slot = threadIdx.x * SURV_ITEMS + j;
+                    keys[j] = slot < count
+                        ? (col_mask - raw_col(smem.surviving_indices[survivor_buf][slot]))
+                        : 0u;
+                    slots[j] = slot;
+                }
+            }
+            __syncthreads();
+            BlockRadixSortT(smem.sort_temp).SortDescending(keys, slots, 0, end_bit);
+            if constexpr (DET_MODE) {
+                if (stage == 0 && sort_by_value && det) {
+                    __syncthreads();
+                    smem.incoming.keys[threadIdx.x] = keys[0];
+                    __syncthreads();
+                    bool local_tie = false;
+                    #pragma unroll
+                    for (uint32_t j = 0; j + 1 < SURV_ITEMS; ++j) {
+                        const uint32_t pos = threadIdx.x * SURV_ITEMS + j;
+                        if (pos + 1u < count && keys[j] == keys[j + 1]) local_tie = true;
+                    }
+                    const uint32_t last_pos = threadIdx.x * SURV_ITEMS + (SURV_ITEMS - 1u);
+                    if (last_pos + 1u < count && threadIdx.x + 1u < NUM_THREADS) {
+                        if (keys[SURV_ITEMS - 1u] == smem.incoming.keys[threadIdx.x + 1u]) local_tie = true;
+                    }
+                    if (__syncthreads_or(local_tie)) {
+                        stage = 1;
+                        continue;
+                    }
+                } else if (stage == 1) {
+                    stage = 2;
+                    continue;
+                }
+            }
+            break;
         }
-        __syncthreads();
-        BlockRadixSortT(smem.sort_temp).SortDescending(keys, slots);
         if (out_index_bytes == 8u) {
             write_sorted_typed<int64_t>(smem, args, row, count, survivor_buf, offset, fill_bits, out_val, slots);
         } else {
             write_sorted_typed<int32_t>(smem, args, row, count, survivor_buf, offset, fill_bits, out_val, slots);
         }
+        }
     }
 
-    template<bool PARTIAL>
+    template<bool PARTIAL, bool DET_MODE = true>
     static __device__ __forceinline__ void finish(
         SharedMemoryPlanFP32& smem, const TopkSelectArgs& args, uint32_t row,
         uint32_t first, uint32_t length, uint32_t survivor_buf, uint32_t count, bool have_nan,
@@ -791,22 +1077,21 @@ public:
             }
         } else {
             if (have_nan) write_public_nan_sentinel(args, row, out_index_bytes);
-            else write_public_outputs(smem, args, row, min(length, args.topk), survivor_buf, out_index_bytes);
+            else write_public_outputs<NUM_EXTRA_SLOTS, DET_MODE>(smem, args, row, min(length, args.topk), survivor_buf, out_index_bytes);
         }
     }
 
-    template<bool PARTIAL>
+    template<bool PARTIAL, bool DET_MODE = true>
     static __device__ __forceinline__ void topk_select_kernel_devfunc(
         const TopkSelectArgs& args, SharedMemoryPlanFP32& smem, uint32_t out_index_bytes,
         uint32_t block = blockIdx.x) {
         const uint32_t shift = PARTIAL ? __ffs(args.ppu_split_count) - 1 : 0;
         const uint32_t row = block >> shift;
-        int length_signed = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
-        if (length_signed < 0 || uint32_t(length_signed) > args.vocab_size) {
-            if (threadIdx.x == 0) kerutils::trap();
-            return;
+        const uint32_t row_length = resolve_row_length(args, row);
+        if constexpr (PARTIAL) {
+            if (row_length <= args.topk && __builtin_expect(topk_decode_skip_short_nan(args), 0)) return;
         }
-        uint32_t length = uint32_t(length_signed);
+        uint32_t length = row_length;
         uint32_t first = 0;
         if constexpr (PARTIAL) {
             const uint32_t segment_size = (((args.vocab_size + args.ppu_split_count - 1) >> shift) + 511u) & ~511u;
@@ -816,6 +1101,19 @@ public:
         const uint32_t* input = static_cast<const uint32_t*>(args.input) +
             uint64_t(row) * args.stride_input_batch + first;
 
+        if constexpr (!PARTIAL) {
+            if (length <= args.topk && __builtin_expect(topk_decode_skip_short_nan(args), 0)) {
+                const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+                if (out_index_bytes == 8u) {
+                    auto* out = static_cast<int64_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+                    write_short_indices<int64_t, NUM_THREADS>(out, args.topk, length, offset, args.idx_oob_fill_value);
+                } else {
+                    auto* out = static_cast<int32_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+                    write_short_indices<int32_t, NUM_THREADS>(out, args.topk, length, offset, args.idx_oob_fill_value);
+                }
+                return;
+            }
+        }
         if (length <= args.topk) {
             bool have_nan = false;
             for (uint32_t i = threadIdx.x; i < length; i += NUM_THREADS) {
@@ -825,7 +1123,7 @@ public:
                 have_nan |= is_nan_bits(bits);
             }
             have_nan = __syncthreads_or(have_nan) != 0;
-            finish<PARTIAL>(smem, args, row, first, length, 0, length, have_nan, out_index_bytes);
+            finish<PARTIAL, DET_MODE>(smem, args, row, first, length, 0, length, have_nan, out_index_bytes);
             return;
         }
 
@@ -838,6 +1136,7 @@ public:
                 smem.surviving_indices[1][j * NUM_THREADS + threadIdx.x] = uint32_t(INT_MAX);
             }
         }
+        constexpr bool det = DET_MODE;
         clear_surviving_msb_hist(smem);
         if (threadIdx.x == 0) smem.layout.init(length);
         __syncthreads();
@@ -848,7 +1147,8 @@ public:
         uint32_t incoming_count = 0u;
         const bool init_aligned = (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
         if constexpr (!PARTIAL && MAX_TOPK >= 1024u) {
-            if (smem.layout.num_perm_segs >= PREFILTER_SEGS) {
+            const bool can_prefilter = smem.layout.num_input_segs > PREFILTER_SEGS;
+            if (can_prefilter) {
                 const uint32_t pf = try_prefilter_init(smem, input, args.topk, init_aligned, have_nan);
                 if (pf == 0xffffffffu) {
                     write_public_nan_sentinel(args, row, out_index_bytes);
@@ -877,10 +1177,10 @@ public:
                 }
                 if (incoming_count) {
                     const bool can_direct = !PARTIAL && is_end &&
-                        !args.return_value && !args.sorted_value && !args.sorted_index;
-                    threshold = reconstruct<!PARTIAL>(
+                        !args.return_value && !args.sorted_value && !args.sorted_index && !det;
+                    threshold = reconstruct<!PARTIAL, NUM_EXTRA_SLOTS, DET_MODE>(
                         smem, incoming_count, args.topk, survivor_buf,
-                        can_direct, &args, row, out_index_bytes);
+                        can_direct, &args, row, out_index_bytes, det);
                     incoming_count = 0;
                     if (can_direct) {
                         wrote_direct = true;
@@ -907,7 +1207,8 @@ public:
                     have_nan = true;
                     return true;
                 }
-                return key_from_bits(bits_val) > threshold;
+                const uint32_t kv = key_from_bits(bits_val);
+                return kv > threshold;
             };
             if constexpr (VECS_PER_ROUND == 2) {
                 const uint32_t seg1 = seg0 + SEGS_PER_VEC;
@@ -964,18 +1265,25 @@ public:
         }
         if (wrote_direct) return;
         have_nan = __syncthreads_or(have_nan) != 0;
-        finish<PARTIAL>(smem, args, row, first, length, survivor_buf, args.topk, have_nan, out_index_bytes);
+        finish<PARTIAL, DET_MODE>(smem, args, row, first, length, survivor_buf, args.topk, have_nan, out_index_bytes);
     }
 
+    template<bool DET_MODE = true>
     static __device__ __forceinline__ void merge_kernel_devfunc(
         const TopkSelectArgs& args, MergeSharedMemoryPlanFP32& smem, uint32_t out_index_bytes) {
         const uint32_t row = blockIdx.x;
-        const int length_signed = args.end_ptr ? args.end_ptr[row] : int(args.vocab_size);
-        if (length_signed < 0 || uint32_t(length_signed) > args.vocab_size) {
-            if (threadIdx.x == 0) kerutils::trap();
+        const uint32_t length = resolve_row_length(args, row);
+        if (length <= args.topk && __builtin_expect(topk_decode_skip_short_nan(args), 0)) {
+            const int offset = args.output_idx_offset ? args.output_idx_offset[row] : 0;
+            if (out_index_bytes == 8u) {
+                auto* out = static_cast<int64_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+                write_short_indices<int64_t, NUM_THREADS>(out, args.topk, length, offset, args.idx_oob_fill_value);
+            } else {
+                auto* out = static_cast<int32_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
+                write_short_indices<int32_t, NUM_THREADS>(out, args.topk, length, offset, args.idx_oob_fill_value);
+            }
             return;
         }
-        const uint32_t length = uint32_t(length_signed);
         const uint32_t count = min(length, args.topk);
         const uint32_t candidates = args.ppu_split_count * args.topk;
         const auto* input = static_cast<const uint64_t*>(args.ppu_workspace) + uint64_t(row) * candidates;
@@ -1014,25 +1322,26 @@ public:
                     write_public_nan_sentinel(args, row, out_index_bytes);
                     return;
                 }
-                reconstruct<false>(smem, size, count, survivor_buf);
+                reconstruct<false, MERGE_EXTRA_SLOTS, DET_MODE>(smem, size, count, survivor_buf, false, nullptr, 0u, 4u,
+                                   DET_MODE);
             }
         }
-        write_public_outputs(smem, args, row, count, survivor_buf, out_index_bytes);
+        write_public_outputs<MERGE_EXTRA_SLOTS, DET_MODE>(smem, args, row, count, survivor_buf, out_index_bytes);
     }
 };
 
-template<PublicRowSpec Spec, bool PARTIAL = false>
+template<PublicRowSpec Spec, bool PARTIAL = false, bool DET_MODE = true>
 __global__ PPU_FP32_LAUNCH_BOUNDS(Spec.threads, TopkSelectKernelFP32<Spec>::TARGET_OCCUPANCY)
 void topk_kernel(TopkSelectArgs args, uint32_t out_index_bytes) {
     __shared__ typename TopkSelectKernelFP32<Spec>::SharedMemoryPlanFP32 smem;
-    TopkSelectKernelFP32<Spec>::template topk_select_kernel_devfunc<PARTIAL>(args, smem, out_index_bytes);
+    TopkSelectKernelFP32<Spec>::template topk_select_kernel_devfunc<PARTIAL, DET_MODE>(args, smem, out_index_bytes);
 }
 
-template<PublicRowSpec Spec>
+template<PublicRowSpec Spec, bool DET_MODE = true>
 __global__ PPU_FP32_LAUNCH_BOUNDS(Spec.threads, 2)
 void merge_topk_kernel(TopkSelectArgs args, uint32_t out_index_bytes) {
     __shared__ typename TopkSelectKernelFP32<Spec>::MergeSharedMemoryPlanFP32 smem;
-    TopkSelectKernelFP32<Spec>::merge_kernel_devfunc(args, smem, out_index_bytes);
+    TopkSelectKernelFP32<Spec>::template merge_kernel_devfunc<DET_MODE>(args, smem, out_index_bytes);
 }
 
 template<PublicRowSpec Spec>
@@ -1040,18 +1349,28 @@ bool plan_row_ctas(KernelSequence& sequence, const TopkSelectArgs& args,
                    const ArchPolicy& policy, uint32_t out_index_bytes) {
     using Kernel = TopkSelectKernelFP32<Spec>;
     if (!policy.can_fit_static_smem(sizeof(typename Kernel::SharedMemoryPlanFP32))) return false;
+    const bool det = topk_increase(args);
     if constexpr (Spec.allow_split) {
         if (args.ppu_split_count > 1 &&
             policy.can_fit_static_smem(sizeof(typename Kernel::MergeSharedMemoryPlanFP32))) {
-            sequence.add(topk_kernel<Spec, true>, args.batch_size * args.ppu_split_count,
-                         Kernel::NUM_THREADS, 0, args, out_index_bytes);
-            sequence.add(merge_topk_kernel<Spec>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
+            if (det) {
+                sequence.add(topk_kernel<Spec, true, true>, args.batch_size * args.ppu_split_count,
+                             Kernel::NUM_THREADS, 0, args, out_index_bytes);
+                sequence.add(merge_topk_kernel<Spec, true>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
+            } else {
+                sequence.add(topk_kernel<Spec, true, false>, args.batch_size * args.ppu_split_count,
+                             Kernel::NUM_THREADS, 0, args, out_index_bytes);
+                sequence.add(merge_topk_kernel<Spec, false>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
+            }
             return true;
         }
     }
     sequence.num_splits = 1;
     sequence.workspace_words = 0;
-    sequence.add(topk_kernel<Spec, false>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
+    if (det)
+        sequence.add(topk_kernel<Spec, false, true>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
+    else
+        sequence.add(topk_kernel<Spec, false, false>, args.batch_size, Kernel::NUM_THREADS, 0, args, out_index_bytes);
     return true;
 }
 
@@ -1098,23 +1417,30 @@ __device__ __forceinline__ uint2 sort_short_tile_output(uint2 pair, uint32_t cou
     return pair;
 }
 
-template<uint32_t Threads, uint32_t MaxK>
+template<uint32_t Capacity, uint32_t Threads, uint32_t MaxK>
 union PublicShortTileScratch {
+    static constexpr uint32_t NWORDS = Capacity / 32;
     using Sort = sail::cub::BlockRadixSort<uint32_t, Threads, MaxK / Threads, uint32_t, 4, true>;
     using SortScratch = std::conditional_t<Threads == 512 && MaxK == 512,
                                            uint2[MaxK], typename Sort::TempStorage>;
     RowShared<Threads / 32, false> rank;
+    struct {
+        uint32_t words[NWORDS];
+        uint32_t warp_tot[Threads / 32];
+    } emit;
     SortScratch sort;
 };
 
-template<uint32_t Capacity, uint32_t Threads, uint32_t MaxK>
+template<uint32_t Capacity, uint32_t Threads, uint32_t MaxK, bool DET_MODE = true>
 __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectArgs args, uint32_t out_index_bytes) {
     constexpr uint32_t Warps = Threads / 32;
     constexpr uint32_t Items = Capacity / Threads;
+    constexpr uint32_t NWORDS = Capacity / 32;
     constexpr uint32_t OutItems = MaxK / Threads;
-    using Sort = typename PublicShortTileScratch<Threads, MaxK>::Sort;
+    static_assert(NWORDS <= Threads);
+    using Sort = typename PublicShortTileScratch<Capacity, Threads, MaxK>::Sort;
     constexpr bool CompactSort = Threads == 512 && OutItems == 1;
-    __shared__ PublicShortTileScratch<Threads, MaxK> temporary;
+    __shared__ PublicShortTileScratch<Capacity, Threads, MaxK> temporary;
     __shared__ uint32_t columns[MaxK];
 
     const uint32_t row = blockIdx.x, thread = threadIdx.x;
@@ -1149,6 +1475,7 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
     const uint2 bounds = reduce_key_bounds(temporary.rank, low, high, warp, lane);
     low = bounds.x;
     high = bounds.y;
+    constexpr bool det = DET_MODE;
     if (count == width || low == high) {
         for (uint32_t i = thread; i < count; i += Threads) columns[i] = i;
     } else {
@@ -1183,15 +1510,99 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
                 ties |= uint32_t(valid && keys[item] == low) << item;
             }
         }
-        SelectedMask selected = pack_selected_mask(temporary.rank.counts[0], above, ties, count);
-        while (selected.mask) {
-            columns[selected.offset++] = uint32_t(__ffs(selected.mask) - 1) * Threads + thread;
-            selected.mask &= selected.mask - 1;
+        if (det) {
+            const uint32_t warp_at = __reduce_add_sync(
+                0xffffffffu, (uint32_t(__popc(above)) << 16) | uint32_t(__popc(ties)));
+            if (lane == 0) temporary.rank.counts[0][warp] = warp_at;
+            __syncthreads();
+            const uint32_t tot_at = __reduce_add_sync(
+                0xffffffffu, lane < Warps ? temporary.rank.counts[0][lane] : 0u);
+            __syncthreads();
+            const uint32_t total_above = tot_at >> 16;
+            const uint32_t total_ties = tot_at & 0xffffu;
+            const uint32_t rem_ties = count - total_above;
+            uint32_t selected = above;
+            if (rem_ties > 0u) {
+                if (total_ties <= rem_ties) {
+                    selected |= ties;
+                } else {
+                    #pragma unroll
+                    for (uint32_t item = 0; item < Items; ++item) {
+                        const uint32_t mask = __ballot_sync(0xffffffffu, (ties >> item) & 1u);
+                        if (lane == 0) temporary.emit.words[item * Warps + warp] = mask;
+                    }
+                    __syncthreads();
+                    const uint32_t my_word = thread < NWORDS ? temporary.emit.words[thread] : 0u;
+                    const uint32_t my_cnt = __popc(my_word);
+                    const uint32_t my_exc = warp_level_exclusive_prefix_sum(my_cnt);
+                    const uint32_t w_sum = __reduce_add_sync(0xffffffffu, my_cnt);
+                    if (lane == 0) temporary.emit.warp_tot[warp] = w_sum;
+                    __syncthreads();
+                    const uint32_t w_exc = __reduce_add_sync(
+                        0xffffffffu, lane < warp ? temporary.emit.warp_tot[lane] : 0u);
+                    const uint32_t word_exc = w_exc + my_exc;
+                    if (thread < NWORDS) {
+                        uint32_t keep = 0u;
+                        if (word_exc < rem_ties) {
+                            const uint32_t take = rem_ties - word_exc;
+                            if (take >= my_cnt) {
+                                keep = my_word;
+                            } else {
+                                uint32_t m = my_word;
+                                for (uint32_t r = 0; r < take; ++r) {
+                                    const uint32_t lsb = m & (0u - m);
+                                    keep |= lsb;
+                                    m ^= lsb;
+                                }
+                            }
+                        }
+                        temporary.emit.words[thread] = keep;
+                    }
+                    __syncthreads();
+                    #pragma unroll
+                    for (uint32_t item = 0; item < Items; ++item) {
+                        const uint32_t keep_mask = temporary.emit.words[item * Warps + warp];
+                        selected |= ((keep_mask >> lane) & 1u) << item;
+                    }
+                    __syncthreads();
+                }
+            }
+            #pragma unroll
+            for (uint32_t item = 0; item < Items; ++item) {
+                const uint32_t mask = __ballot_sync(0xffffffffu, (selected >> item) & 1u);
+                if (lane == 0) temporary.emit.words[item * Warps + warp] = mask;
+            }
+            __syncthreads();
+            const uint32_t my_word = thread < NWORDS ? temporary.emit.words[thread] : 0u;
+            const uint32_t my_cnt = __popc(my_word);
+            const uint32_t my_exc = warp_level_exclusive_prefix_sum(my_cnt);
+            const uint32_t w_sum = __reduce_add_sync(0xffffffffu, my_cnt);
+            if (lane == 0) temporary.emit.warp_tot[warp] = w_sum;
+            __syncthreads();
+            const uint32_t w_exc = __reduce_add_sync(
+                0xffffffffu, lane < warp ? temporary.emit.warp_tot[lane] : 0u);
+            if (thread < NWORDS && my_word != 0u) {
+                uint32_t out = w_exc + my_exc;
+                uint32_t m = my_word;
+                const uint32_t col_base = thread << 5;
+                while (m) {
+                    const uint32_t bit = uint32_t(__ffs(m) - 1);
+                    columns[out++] = col_base + bit;
+                    m &= m - 1u;
+                }
+            }
+        } else {
+            SelectedMask selected = pack_selected_mask(temporary.rank.counts[0], above, ties, count);
+            while (selected.mask) {
+                columns[selected.offset++] = uint32_t(__ffs(selected.mask) - 1) * Threads + thread;
+                selected.mask &= selected.mask - 1;
+            }
         }
     }
     __syncthreads();
     const uint32_t fill_bits = __float_as_uint(args.value_oob_fill_value);
-    if (!args.sorted_value && !args.sorted_index) {
+    // Increase already emits columns in ascending order.
+    if (!args.sorted_value && (!args.sorted_index || det)) {
         if (out_index_bytes == 8u) {
             auto* out_idx = static_cast<int64_t*>(args.output_index) + uint64_t(row) * args.stride_output_index_batch;
             for (uint32_t i = thread; i < args.topk; i += Threads) {
@@ -1224,8 +1635,13 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
     for (uint32_t j = 0; j < OutItems; ++j) {
         const uint32_t pos = thread * OutItems + j;
         index[j] = pos < count ? columns[pos] : 0;
-        if (args.sorted_value) order[j] = pos < count ? ordered_key_from_bits(scores[index[j]]) : 0;
-        else order[j] = pos < count ? ~index[j] : 0;
+        if (args.sorted_value) {
+            order[j] = pos < count
+                ? (det ? canonical_key_from_bits(scores[index[j]]) : ordered_key_from_bits(scores[index[j]]))
+                : 0;
+        } else {
+            order[j] = pos < count ? ~index[j] : 0;
+        }
     }
     if constexpr (CompactSort) {
         const uint2 sorted = sort_short_tile_output({order[0], index[0]}, count, temporary.sort);
@@ -1240,7 +1656,9 @@ __global__ PPU_FP32_LAUNCH_BOUNDS(Threads, 2) void public_short_tile(TopkSelectA
         const uint32_t pos = thread * OutItems + j;
         if (pos < count) {
             const uint32_t key = order[j];
-            raw[j] = args.sorted_value ? key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu) : scores[index[j]];
+            raw[j] = (args.sorted_value && !det)
+                ? (key ^ ((key >> 31) ? 0x80000000u : 0xffffffffu))
+                : scores[index[j]];
         }
     }
     __syncthreads();
@@ -1271,9 +1689,13 @@ template<typename Index>
 bool plan_public_short_tile(KernelSequence& sequence, const TopkSelectArgs& args,
                             const ArchPolicy& policy) {
     constexpr uint32_t out_index_bytes = sizeof(Index);
+    const bool det = topk_increase(args);
     const auto add = [&]<uint32_t Capacity, uint32_t Threads, uint32_t MaxK>() {
-        if (!policy.can_fit_static_smem(sizeof(PublicShortTileScratch<Threads, MaxK>) + sizeof(uint32_t) * MaxK)) return false;
-        sequence.add(public_short_tile<Capacity, Threads, MaxK>, args.batch_size, Threads, 0, args, out_index_bytes);
+        if (!policy.can_fit_static_smem(sizeof(PublicShortTileScratch<Capacity, Threads, MaxK>) + sizeof(uint32_t) * MaxK)) return false;
+        if (det)
+            sequence.add(public_short_tile<Capacity, Threads, MaxK, true>, args.batch_size, Threads, 0, args, out_index_bytes);
+        else
+            sequence.add(public_short_tile<Capacity, Threads, MaxK, false>, args.batch_size, Threads, 0, args, out_index_bytes);
         return true;
     };
     const auto select = [&]<uint32_t Capacity, uint32_t Threads>() {

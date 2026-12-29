@@ -7,6 +7,8 @@
 python ./ds_tests/test_paged.py
 python ./ds_tests/test_ppu.py --quick
 python ./ds_tests/test_ppu.py --quick --dtype fp32
+python ./ds_tests/test_ppu.py --quick --dtype fp32 --mode increase
 python ./ds_tests/test_ppu.py --stream-only
 python ./ds_tests/test_ppu.py --dtype fp32 --stream-only
+python ./ds_tests/test_ppu.py --dtype fp32 --mode increase --stream-only
 python ./ds_tests/test_topk_fp16.py

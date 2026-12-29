@@ -21,7 +21,7 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         const bool scalar_best = k == 1;
         const bool beyond_top5 = k > 5 && k <= 32 && (tuned ? batch >= 64 : waves >= 2.0f);
         const bool top5_warp = k == 5 && (tuned ? batch >= 16 : waves >= 0.5f);
-        constexpr size_t warp_smem = sizeof(small_k::Candidate) * 32 * 32 + sizeof(uint32_t);
+        constexpr size_t warp_smem = sizeof(small_k::Candidate) * 32 * 32 + sizeof(uint2);
         if (warp_batch && (scalar_best || beyond_top5 || top5_warp) && policy.can_fit_static_smem(warp_smem))
             return {SamplerRoute::small_warp};
     }
@@ -33,7 +33,8 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
     constexpr size_t bucket_smem = std::max({
         sizeof(bucket::SampleStorage),
         sizeof(bucket::BucketSort<bucket::FINISH_SORT_CAPACITY>::TempStorage),
-        sizeof(sampler::LowVgprRecovery::Shared)});
+        sizeof(bucket::BucketTieScratch<bucket::FINISH_SORT_CAPACITY>),
+        sizeof(sampler::LowVgprRecovery::Shared)}) + sizeof(uint32_t) * (bucket::THREADS / 32u * 2u + bucket::FINISH_SORT_CAPACITY / 32u);
     if (batch && width <= 262144 && (small_bucket || large_bucket) && policy.can_fit_static_smem(bucket_smem)) {
         const auto capacity = bucket::RETAINED_MULTIPLIER * std::max(k, bucket::MIN_CAPACITY);
         int64_t words = sizeof(bucket::Header) / sizeof(uint32_t) + (bucket::BINS + 1) * capacity;
@@ -43,8 +44,10 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
         return {SamplerRoute::cooperative, int64_t(batch) * words, true};
     }
 
-    constexpr size_t pivot_smem = std::max(sizeof(pivot::CandidateSort<pivot::FINISH_CAPACITY_MAX>::TempStorage),
-                                           sizeof(pivot::RetryStorage));
+    constexpr size_t pivot_smem = std::max({sizeof(pivot::CandidateSort<pivot::FINISH_CAPACITY_MAX>::TempStorage),
+                                            sizeof(pivot::PivotTieScratch<pivot::FINISH_CAPACITY_MAX>),
+                                            sizeof(pivot::RetryStorage)}) +
+                                  sizeof(uint32_t) * (pivot::FINISH_CAPACITY_MAX / 32u);
     if (batch && (!tuned || batch >= 32) && batch <= 65535 && k >= 256 && k <= 1024 &&
         policy.can_fit_static_smem(pivot_smem) &&
         width <= 1024 * k && width % 4 == 0) {
@@ -60,8 +63,15 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
 void plan_sampler_oom(KernelSequence& sequence, const TopkSelectArgs& args, uint32_t out_index_bytes) {
     // Both cooperative routes already budget LowVgprRecovery::Shared.
     constexpr int64_t words_per_pair = sizeof(uint64_t) / sizeof(uint32_t);
-    sequence.workspace_words = args.sorted_value ? 2 * words_per_pair * args.topk : 0;
-    sequence.add(sampler::recover_full_rows, args.sorted_value ? 1u : args.batch_size,
+    constexpr int64_t max_oom_scratch_words = (16ll * 1024ll * 1024ll) / sizeof(uint32_t);
+    const bool need_sort_buf = args.sorted_value || topk_increase(args);
+    const int64_t row_words = 2 * words_per_pair * int64_t(args.topk);
+    const uint32_t max_ctas = (need_sort_buf && row_words > 0)
+        ? std::max(1u, uint32_t(max_oom_scratch_words / row_words))
+        : args.batch_size;
+    const uint32_t grid = need_sort_buf ? std::min(args.batch_size, max_ctas) : args.batch_size;
+    sequence.workspace_words = need_sort_buf ? int64_t(grid) * row_words : 0;
+    sequence.add(sampler::recover_full_rows, grid,
                  sampler::LowVgprRecovery::THREADS, 0, args, out_index_bytes);
 }
 
@@ -70,7 +80,10 @@ void plan_sampler_kernels(KernelSequence& sequence, const SamplerPlan& plan, con
     constexpr uint32_t out_index_bytes = sizeof(Index);
     switch (plan.route) {
         case SamplerRoute::small_warp:
-            sequence.add(small_k::warp_small_topk, args.batch_size, 1024, 0, args, out_index_bytes);
+            if (topk_increase(args))
+                sequence.add(small_k::warp_small_topk<true>, args.batch_size, 1024, 0, args, out_index_bytes);
+            else
+                sequence.add(small_k::warp_small_topk<false>, args.batch_size, 1024, 0, args, out_index_bytes);
             return;
         case SamplerRoute::cooperative:
             if (plan.multi_bin) {

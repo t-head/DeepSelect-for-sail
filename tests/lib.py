@@ -22,6 +22,7 @@ class TestParam:
     idx_oob_fill_value: int = -2000003
     value_oob_fill_value: float = -17.0
     sorted_value: bool = False
+    mode: str = "fast"
 
 
 @dataclass
@@ -78,11 +79,12 @@ def generate_testcase(p):
     return Testcase(scores, end, offset)
 
 
-def call_topk(p, data, output_idx=None):
+def call_topk(p, data, output_idx=None, output_val=None):
     return deep_select.topk(
         data.input, p.topk, sorted=p.sorted_value, end=data.end, indices_type=p.out_idx_dtype, sorted_index=p.sorted_index,
         output_idx=output_idx, output_idx_offset=data.output_idx_offset, idx_oob_fill_value=p.idx_oob_fill_value,
         value_oob_fill_value=p.value_oob_fill_value, return_value=p.return_value, abort_when_nan_found=False,
+        output_val=output_val, mode=p.mode,
     )
 
 
@@ -139,6 +141,8 @@ def check_result(p, data, result):
         rows = slice(start, start + chunk)
         scores, idx = data.input[rows], indices[rows]
         end = data.end[rows] if data.end is not None else torch.full_like(idx[:, 0], p.vocab_size)
+        if p.dtype == torch.float32:
+            end = end.clamp(0, p.vocab_size)
         in_range = columns < end[:, None]
         nan_rows = (scores.isnan() & in_range).any(dim=1)
         if p.dtype == torch.bfloat16:
@@ -157,7 +161,10 @@ def check_result(p, data, result):
         assert (ordered[:, 1:] != ordered[:, :-1])[valid[:, 1:] & active].all(), "duplicate index"
         if p.sorted_value:
             assert (values[rows][:, :-1] >= values[rows][:, 1:])[valid[:, 1:] & active].all(), "value order"
-        if p.sorted_index:
+            if p.mode == "increase":
+                eq_val = values[rows][:, :-1] == values[rows][:, 1:]
+                assert ((~eq_val) | (src[:, :-1] < src[:, 1:]))[valid[:, 1:] & active].all(), "increase sorted tie order"
+        if p.sorted_index or (p.mode == "increase" and not p.sorted_value):
             assert (src == ordered)[valid & active].all(), "index order"
 
         safe_idx = src.masked_fill(~(valid & active), 0)
@@ -172,3 +179,55 @@ def check_result(p, data, result):
         remaining = scores.masked_fill(~in_range, -torch.inf)
         remaining.scatter_(1, safe_idx, -torch.inf)
         assert (picked.amin(dim=1) >= remaining.amax(dim=1))[selecting].all(), "omitted a higher score"
+        if p.mode == "increase" and selecting.any():
+            threshold = picked.amin(dim=1, keepdim=True)
+            max_sel_tie = src.masked_fill(picked != threshold, -1).amax(dim=1)
+            unselected = in_range.clone()
+            unselected.scatter_(1, safe_idx, False)
+            unsel_tie = unselected & (scores == threshold)
+            min_unsel_tie = columns.expand_as(scores).masked_fill(~unsel_tie, p.vocab_size).amin(dim=1)
+            assert (max_sel_tie < min_unsel_tie)[selecting].all(), "increase cutoff tie-break"
+
+
+def check_decode_result(logits, seq_lens, topk, next_n, indices, idx_oob_fill_value=-1, mode="increase"):
+    bs, vocab_size = logits.shape
+    assert indices.shape == (bs, topk) and indices.dtype == torch.int32, "decode index shape or dtype"
+    rows = torch.arange(bs, device=logits.device)
+    ends = (seq_lens.long()[rows // next_n] - next_n + (rows % next_n) + 1).clamp(0, vocab_size)
+    columns = torch.arange(vocab_size, device=logits.device)
+    slots = torch.arange(topk, device=logits.device)
+    chunk = max(1, (4 << 20) // max(1, vocab_size))
+    for start in range(0, bs, chunk):
+        sl = slice(start, start + chunk)
+        scores, idx, end = logits[sl], indices[sl], ends[sl]
+        in_range = columns < end[:, None]
+        nan_rows = (scores.isnan() & in_range).any(dim=1) & (end > topk)
+        assert (idx[nan_rows, 0] == 0x3F3F3F3F).all(), "decode NaN sentinel"
+        if topk > 1:
+            assert (idx[nan_rows, 1:] == idx_oob_fill_value).all(), "decode NaN tail fill"
+        short = (end <= topk) & ~nan_rows
+        if short.any():
+            short_valid = slots < end[short, None]
+            expected_short = torch.where(short_valid, slots.to(torch.int32), idx_oob_fill_value)
+            assert torch.equal(idx[short], expected_short), "decode short row"
+        selecting = (end > topk) & ~nan_rows
+        if selecting.any():
+            sel_scores, sel_idx, sel_end = scores[selecting], idx[selecting].long(), end[selecting]
+            sel_in_range = columns < sel_end[:, None]
+            assert ((sel_idx >= 0) & (sel_idx < sel_end[:, None])).all(), "decode index out of bounds"
+            ordered = sel_idx.sort(dim=1).values
+            assert (ordered[:, 1:] > ordered[:, :-1]).all(), "decode duplicate index"
+            if mode == "increase":
+                assert torch.equal(sel_idx, ordered), "decode increase index order"
+            picked = sel_scores.gather(1, sel_idx)
+            remaining = sel_scores.masked_fill(~sel_in_range, -torch.inf)
+            remaining.scatter_(1, sel_idx, -torch.inf)
+            assert (picked.amin(dim=1) >= remaining.amax(dim=1)).all(), "decode omitted a higher score"
+            if mode == "increase":
+                threshold = picked.amin(dim=1, keepdim=True)
+                max_sel_tie = sel_idx.masked_fill(picked != threshold, -1).amax(dim=1)
+                unselected = sel_in_range.clone()
+                unselected.scatter_(1, sel_idx, False)
+                unsel_tie = unselected & (sel_scores == threshold)
+                min_unsel_tie = columns.expand_as(sel_scores).masked_fill(~unsel_tie, vocab_size).amin(dim=1)
+                assert (max_sel_tie < min_unsel_tie).all(), "decode increase cutoff tie-break"

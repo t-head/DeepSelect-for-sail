@@ -3,13 +3,66 @@
 #include "structs.h"
 #include "ppu_kernels/bit_utils.cuh"
 #include "ppu_kernels/utils.cuh"
+#include "topk_index_sort.cuh"
 
 namespace topk_select_fp32 {
 
-// Public/sampler numeric ties merge signed zeros.
+// Public/sampler numeric ties merge signed zeros (branchless; bit-exact for all 2^32 uint32 patterns).
 __device__ __forceinline__ uint32_t canonical_key_from_bits(uint32_t bits) {
-    return topk_select_common::key_from_bits(bits);
+    bits &= -uint32_t(bits != 0x80000000u);
+    return bits ^ (uint32_t(int32_t(bits) >> 31) | 0x80000000u);
 }
+
+// Both regular FP32 and MTP decode clamp signed lengths before any input load.
+// Widen before subtracting the MTP lookback so INT32_MIN cannot wrap.
+template <bool DECODE_MODE = true>
+__device__ __forceinline__ uint32_t resolve_row_length(const TopkSelectArgs& args, uint32_t row) {
+    if constexpr (DECODE_MODE) {
+        const uint32_t nn = args.decode_next_n;
+        if (__builtin_expect(nn > 1u, 0)) {
+            const int64_t raw = int64_t(args.end_ptr[row / nn]) - nn + (row % nn) + 1;
+            return raw <= 0 ? 0u : min(uint32_t(raw), args.vocab_size);
+        }
+    }
+    if (!args.end_ptr) return args.vocab_size;
+    return min(uint32_t(max(args.end_ptr[row], 0)), args.vocab_size);
+}
+
+template <typename Index, bool DECODE_MODE = true>
+__device__ __forceinline__ void write_nan_sentinel_cta(const TopkSelectArgs& args, Index* out) {
+    if (args.abort_when_nan_found) {
+        if (threadIdx.x == 0u) assert(false && "DeepSelect PPU: NaN found");
+        return;
+    }
+    if (threadIdx.x == 0u) out[0] = Index(0x3f3f3f3f);
+    if constexpr (DECODE_MODE) {
+        if (__builtin_expect(topk_decode_nan_fill_tail(args), 0)) {
+            const Index fill = Index(args.idx_oob_fill_value);
+            for (uint32_t i = threadIdx.x + 1u; i < args.topk; i += blockDim.x) {
+                out[i] = fill;
+            }
+        }
+    }
+}
+
+template <typename Index, bool DECODE_MODE = true>
+__device__ __forceinline__ void write_nan_sentinel_warp(
+    const TopkSelectArgs& args, Index* out, uint32_t lane) {
+    if (args.abort_when_nan_found) {
+        if (lane == 0u) assert(false && "DeepSelect PPU: NaN found");
+        return;
+    }
+    if (lane == 0u) out[0] = Index(0x3f3f3f3f);
+    if constexpr (DECODE_MODE) {
+        if (__builtin_expect(topk_decode_nan_fill_tail(args), 0)) {
+            const Index fill = Index(args.idx_oob_fill_value);
+            for (uint32_t i = lane + 1u; i < args.topk; i += 32u) {
+                out[i] = fill;
+            }
+        }
+    }
+}
+
 
 // Take one contiguous span in each stratum. Jitter by stratum and row so
 // adjacent samples cover memory sectors without sharing the same phase.
