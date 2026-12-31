@@ -522,16 +522,37 @@ static void append_sample_recover_m2(KernelSequence& sequence, const TopkSelectA
 }
 
 void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, const ArchPolicy& policy) {
-    // The largest step is split recovery: refinement plus failed_chunk, is_fail,
-    // nf_shared and four parameters shared by the two stages.
-    constexpr size_t recovery = indexer::detail::refine_smem<512> +
-        256 * (sizeof(unsigned) + sizeof(uint8_t)) + 5 * sizeof(unsigned);
-    if (!policy.can_fit_static_smem(recovery)) return plan_indexer_stream(sequence, a, policy);
     const auto num_cus = policy.sched_units;
     using Index = int32_t;
     const uintptr_t output_start = reinterpret_cast<uintptr_t>(a.output_index);
     const bool adaptive_layout = sglang_adaptive_layout<Index>(a, num_cus);
     const bool inc = topk_increase(a);
+    const uint32_t collect_512_min_waves = policy.fp32.sample_collect_512_min_waves;
+    const bool use_collect_512 =
+        a.batch_size >= collect_512_min_waves * num_cus && (!inc || a.vocab_size <= (1u << 24));
+    // The largest step in fast mode is split recovery: refinement plus failed_chunk,
+    // is_fail, nf_shared and four parameters shared by the two stages.
+    constexpr size_t recovery = indexer::detail::refine_smem<512> +
+        256 * (sizeof(unsigned) + sizeof(uint8_t)) + 5 * sizeof(unsigned);
+    size_t required_smem = recovery;
+    if (inc) {
+        if (a.ppu_split_count > 1) {
+            if (a.topk == 2048 && !a.return_value && !a.sorted_value && !a.sorted_index && adaptive_layout) {
+                constexpr size_t finish_certified_inc =
+                    sizeof(topk_select_fp32::R9SortScratch<512>) +
+                    sizeof(topk_select_fp32::RowShared<16, true>) +
+                    sizeof(unsigned) * (512 + 16 + 1);
+                required_smem = std::max(required_smem, finish_certified_inc);
+            }
+        } else if (!use_collect_512) {
+            constexpr size_t collect_finish_1024_inc =
+                sizeof(indexer::detail::CollectWorkUnion<1024, true>) +
+                sizeof(indexer::detail::CollectStageBuf<false>) +
+                sizeof(unsigned) * (4 + 2 + 1);
+            required_smem = std::max(required_smem, collect_finish_1024_inc);
+        }
+    }
+    if (!policy.can_fit_static_smem(required_smem)) return plan_indexer_stream(sequence, a, policy);
     if (a.ppu_split_count > 1) {
         if (a.topk == 2048 && !a.return_value && !a.sorted_value && !a.sorted_index && adaptive_layout) {
             const bool decode = topk_is_decode_mode(a);
@@ -580,8 +601,7 @@ void plan_coop_wide_auto(KernelSequence& sequence, const TopkSelectArgs& a, cons
         }
         return;
     }
-    const uint32_t collect_512_min_waves = policy.fp32.sample_collect_512_min_waves;
-    if (a.batch_size >= collect_512_min_waves * num_cus && (!inc || a.vocab_size <= (1u << 24))) {
+    if (use_collect_512) {
         const bool use_simt_short = adaptive_layout && !a.return_value &&
             !a.sorted_value && !a.sorted_index && a.end_ptr &&
             output_start % 16 == 0 && a.stride_output_index_batch % 4 == 0;

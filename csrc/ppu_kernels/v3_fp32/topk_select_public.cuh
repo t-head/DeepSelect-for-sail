@@ -109,9 +109,14 @@ public:
             num_input_segs = (n + NUM_ELEMS_PER_SEG - 1) / NUM_ELEMS_PER_SEG;
         }
 
-        // Linear traversal visits equal-score candidates in increasing segment order.
-        static __device__ __forceinline__ uint32_t segment_base(uint32_t logical_seg) {
-            return logical_seg * NUM_ELEMS_PER_SEG;
+        // Permute only the initial window in fast mode. Sample MAX_TOPK scores from the
+        // tail so ascending rows start with a high cutoff. Increase must see earlier ties first.
+        template<bool DET_MODE>
+        __device__ __forceinline__ uint32_t window_col(uint32_t col, uint32_t window) const {
+            if constexpr (!DET_MODE) {
+                if (length > window && col >= window - MAX_TOPK) return length - window + col;
+            }
+            return col;
         }
     };
 
@@ -340,6 +345,7 @@ public:
         };
     }
 
+    template<bool DET_MODE>
     static __device__ __forceinline__ uint32_t load_init_to_incoming(
         SharedMemoryPlanFP32& smem, const uint32_t* input, const InputLayout& layout,
         bool aligned, bool& have_nan) {
@@ -348,9 +354,8 @@ public:
         for (uint32_t v = 0; v < INIT_VECS_PER_THREAD; ++v) {
             const uint32_t elem_base = (v * NUM_THREADS + threadIdx.x) * 4;
             const uint32_t seg = elem_base / NUM_ELEMS_PER_SEG;
-            const uint32_t off = elem_base & (NUM_ELEMS_PER_SEG - 1u);
             if (seg < layout.num_input_segs) {
-                const uint32_t col = layout.segment_base(seg) + off;
+                const uint32_t col = layout.template window_col<DET_MODE>(elem_base, NUM_ELEMS_IN_INIT_WINDOW);
                 const uint4 word = load_vec4(input, col, layout.length, aligned);
                 const uint32_t vals[4]{word.x, word.y, word.z, word.w};
                 #pragma unroll
@@ -374,7 +379,7 @@ public:
     }
 
     // Parameterized wide initial sampling prefilter for all large K >= 1024 (K=1024, 2048, 4096).
-    // Scans 8 * MAX_TOPK permuted elements via a 4096-bin 12-bit histogram in incoming.keys, then
+    // Scans 8 * MAX_TOPK elements via a 4096-bin 12-bit histogram in incoming.keys, then
     // compacts the top >= b_piv candidates (when <= NUM_EXTRA_SLOTS) so initial threshold jumps to ~top 1/8.
     static constexpr uint32_t PREFILTER_SEGS = (8u * MAX_TOPK) / NUM_ELEMS_PER_SEG;
     static constexpr uint32_t PREFILTER_BINS = 4096u;
@@ -389,13 +394,15 @@ public:
         }
     }
 
+    template<bool DET_MODE>
     static __device__ __forceinline__ uint32_t try_prefilter_init(
         SharedMemoryPlanFP32& smem, const uint32_t* input, uint32_t topk,
         bool aligned, bool& have_nan) {
-        constexpr uint32_t SEGS_PER_VEC = (NUM_THREADS * 4u) / NUM_ELEMS_PER_SEG;
-        constexpr uint32_t PREFILTER_STEPS = PREFILTER_SEGS / SEGS_PER_VEC;
-        const uint32_t local_seg = (threadIdx.x * 4u) / NUM_ELEMS_PER_SEG;
-        const uint32_t off_in_seg = (threadIdx.x * 4u) & (NUM_ELEMS_PER_SEG - 1u);
+        constexpr uint32_t WINDOW = PREFILTER_SEGS * NUM_ELEMS_PER_SEG;
+        constexpr uint32_t PREFILTER_STEPS = WINDOW / (NUM_THREADS * 4u);
+        const auto sample_col = [&](uint32_t step) {
+            return smem.layout.template window_col<DET_MODE>((step * NUM_THREADS + threadIdx.x) * 4u, WINDOW);
+        };
 
         const uint4 zero{0u, 0u, 0u, 0u};
         for (uint32_t i = threadIdx.x; i < PREFILTER_BINS / 4u; i += NUM_THREADS) {
@@ -406,7 +413,7 @@ public:
         bool pre_nan = false;
         #pragma unroll 1
         for (uint32_t step = 0u; step < PREFILTER_STEPS; ++step) {
-            const uint32_t col = smem.layout.segment_base(step * SEGS_PER_VEC + local_seg) + off_in_seg;
+            const uint32_t col = sample_col(step);
             const uint4 w = load_vec4(input, col, smem.layout.length, aligned);
             pre_nan |= is_nan_bits(w.x) || is_nan_bits(w.y) || is_nan_bits(w.z) || is_nan_bits(w.w);
             warp_hist_add_all32_4096(smem.incoming.keys, census_key(w.x) >> PREFILTER_SHIFT);
@@ -460,7 +467,7 @@ public:
         uint32_t out_count = 0u;
         #pragma unroll 1
         for (uint32_t step = 0u; step < PREFILTER_STEPS; ++step) {
-            const uint32_t col = smem.layout.segment_base(step * SEGS_PER_VEC + local_seg) + off_in_seg;
+            const uint32_t col = sample_col(step);
             const uint4 w = load_vec4(input, col, smem.layout.length, aligned);
             const uint32_t k0 = census_key(w.x), k1 = census_key(w.y);
             const uint32_t k2 = census_key(w.z), k3 = census_key(w.w);
@@ -1145,11 +1152,12 @@ public:
         uint32_t survivor_buf = 0;
         uint32_t base_seg = NUM_INIT_SEGS;
         uint32_t incoming_count = 0u;
-        const bool init_aligned = (reinterpret_cast<uintptr_t>(input) & 15u) == 0;
+        const bool init_aligned = (reinterpret_cast<uintptr_t>(input) & 15u) == 0 &&
+                                  (DET_MODE || (length & 3u) == 0);
         if constexpr (!PARTIAL && MAX_TOPK >= 1024u) {
             const bool can_prefilter = smem.layout.num_input_segs > PREFILTER_SEGS;
             if (can_prefilter) {
-                const uint32_t pf = try_prefilter_init(smem, input, args.topk, init_aligned, have_nan);
+                const uint32_t pf = try_prefilter_init<DET_MODE>(smem, input, args.topk, init_aligned, have_nan);
                 if (pf == 0xffffffffu) {
                     write_public_nan_sentinel(args, row, out_index_bytes);
                     return;
@@ -1161,16 +1169,24 @@ public:
             }
         }
         if (incoming_count == 0u) {
-            incoming_count = load_init_to_incoming(smem, input, smem.layout, init_aligned, have_nan);
+            incoming_count = load_init_to_incoming<DET_MODE>(smem, input, smem.layout, init_aligned, have_nan);
         }
+        // The window covered [0, window - tail) and [length - tail, length).
+        // Scan the remaining interval linearly, without a per-segment modulo or tail branch.
+        constexpr uint32_t TAIL_SEGS = MAX_TOPK / NUM_ELEMS_PER_SEG;
+        static_assert(MAX_TOPK % NUM_ELEMS_PER_SEG == 0);
+        const uint32_t tail_segs = !DET_MODE && length > NUM_ELEMS_IN_INIT_WINDOW ? TAIL_SEGS : 0u;
+        base_seg -= tail_segs;
+        const uint32_t scan_segs = smem.layout.num_input_segs - tail_segs;
+        const uint32_t scan_length = length - tail_segs * NUM_ELEMS_PER_SEG;
         uint32_t threshold = 0;
         bool need_init = true;
         bool wrote_direct = false;
 
         constexpr uint32_t SEGS_PER_VEC = (NUM_THREADS * 4) / NUM_ELEMS_PER_SEG;
         while (true) {
-            if (need_init || incoming_count >= RECONSTRUCT_THRESHOLD || base_seg >= smem.layout.num_input_segs) {
-                const bool is_end = base_seg >= smem.layout.num_input_segs;
+            if (need_init || incoming_count >= RECONSTRUCT_THRESHOLD || base_seg >= scan_segs) {
+                const bool is_end = base_seg >= scan_segs;
                 if (is_end) {
                     have_nan = __syncthreads_or(have_nan) != 0;
                     if (have_nan) break;
@@ -1195,14 +1211,14 @@ public:
             const uint32_t off_in_seg = (threadIdx.x * 4) & (NUM_ELEMS_PER_SEG - 1u);
             const uint32_t seg0 = base_seg + local_seg;
             base_seg += NUM_SEGS_PER_ROUND;
-            const bool v0 = seg0 < smem.layout.num_input_segs;
-            const uint32_t col0 = v0 ? (smem.layout.segment_base(seg0) + off_in_seg) : 0u;
+            const bool v0 = seg0 < scan_segs;
+            const uint32_t col0 = v0 ? (seg0 * NUM_ELEMS_PER_SEG + off_in_seg) : 0u;
             uint4 w0{0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u};
             uint4 w1{0xff800000u, 0xff800000u, 0xff800000u, 0xff800000u};
             uint32_t col1 = 0u;
             uint32_t hits = 0;
             const auto test_lane = [&](uint32_t col, uint32_t bits_val) {
-                if (col >= length) return false;
+                if (col >= scan_length) return false;
                 if (is_nan_bits(bits_val)) {
                     have_nan = true;
                     return true;
@@ -1212,13 +1228,13 @@ public:
             };
             if constexpr (VECS_PER_ROUND == 2) {
                 const uint32_t seg1 = seg0 + SEGS_PER_VEC;
-                const bool v1 = seg1 < smem.layout.num_input_segs;
-                col1 = v1 ? (smem.layout.segment_base(seg1) + off_in_seg) : 0u;
-                if (aligned && v0 && v1 && col0 + 3 < length && col1 + 3 < length) {
+                const bool v1 = seg1 < scan_segs;
+                col1 = v1 ? (seg1 * NUM_ELEMS_PER_SEG + off_in_seg) : 0u;
+                if (aligned && v0 && v1 && col0 + 3 < scan_length && col1 + 3 < scan_length) {
                     load_global_pair(input + col0, input + col1, w0, w1);
                 } else {
-                    if (v0) w0 = load_vec4(input, col0, length, aligned);
-                    if (v1) w1 = load_vec4(input, col1, length, aligned);
+                    if (v0) w0 = load_vec4(input, col0, scan_length, aligned);
+                    if (v1) w1 = load_vec4(input, col1, scan_length, aligned);
                 }
                 if (v0) {
                     hits |= uint32_t(test_lane(col0 + 0u, w0.x)) << 0;
@@ -1234,7 +1250,7 @@ public:
                 }
             } else {
                 if (v0) {
-                    w0 = load_vec4(input, col0, length, aligned);
+                    w0 = load_vec4(input, col0, scan_length, aligned);
                     hits |= uint32_t(test_lane(col0 + 0u, w0.x)) << 0;
                     hits |= uint32_t(test_lane(col0 + 1u, w0.y)) << 1;
                     hits |= uint32_t(test_lane(col0 + 2u, w0.z)) << 2;

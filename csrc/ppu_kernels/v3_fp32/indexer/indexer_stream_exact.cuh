@@ -515,7 +515,7 @@ __device__ bool sample_select_direct(TopkSelectArgs a, Shared<THREADS>& s, unsig
     constexpr unsigned WARPS = THREADS / 32;
     unsigned t = threadIdx.x, lane = t & 31, warp = t >> 5;
     constexpr bool det = DET_MODE;
-    const bool sort_out = det && ALLOW_ORDER && a.stride_output_index_batch != 0;
+    const bool sort_out = det && ALLOW_ORDER;
     auto out = static_cast<Index*>(a.output_index) + uint64_t(row) * a.stride_output_index_batch;
     int offset = a.output_idx_offset ? a.output_idx_offset[row] : 0;
     unsigned keys[LIMIT / THREADS], indices[LIMIT / THREADS];
@@ -893,9 +893,9 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
                 } else {
                     auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
                     if (staged <= 1024u)
-                        sample_select_direct<THREADS, Index, 1024u, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                        sample_select_direct<THREADS, Index, 1024u, false, false, false, true, false, DET_MODE>(selection, s, staged, cold_pairs, row);
                     else
-                        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true>(selection, s, staged, cold_pairs, row);
+                        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true, false, DET_MODE>(selection, s, staged, cold_pairs, row);
                 }
                 if constexpr (SORT_IN_PLACE) {
                     sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
@@ -1081,7 +1081,7 @@ __device__ void finish_overflow_12bit(TopkSelectArgs a, Shared<THREADS>& s, Stre
         for (unsigned i = t; i < population; i += THREADS) out[higher + i] = Index(cold_pairs[i].y) + offset;
     } else {
         auto selection = a; selection.topk = remaining; selection.output_index = out + higher; selection.stride_output_index_batch = 0;
-        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true>(selection, s, population, cold_pairs, row);
+        sample_select_direct<THREADS, Index, CAP_COLD, false, false, false, true, false, DET_MODE>(selection, s, population, cold_pairs, row);
     }
     if constexpr (SORT_IN_PLACE) {
         sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s, h.hist + 2304u, len);
@@ -1690,7 +1690,7 @@ __device__ void streaming_exact_increase(TopkSelectArgs a, IncreaseState<THREADS
         selection.output_index = inc.gt_buf + higher;
         selection.stride_output_index_batch = 0;
         selection.output_idx_offset = nullptr;
-        sample_select_direct<THREADS, unsigned, CAP, true, false, false, false, false>(
+        sample_select_direct<THREADS, unsigned, CAP, true, false, false, false, false, true>(
             selection, s, population, nullptr, row);
     }
     __syncthreads();
@@ -1803,7 +1803,7 @@ __device__ void exact_body(TopkSelectArgs a, Shared<THREADS>& s, unsigned row) {
         selection.topk = remaining;
         selection.output_index = out + s.above;
         selection.stride_output_index_batch = 0;
-        sample_select_direct<THREADS, Index, CAP, true, false, false, false, true, DET_MODE>(selection, s, ties, nullptr, row);
+        sample_select_direct<THREADS, Index, CAP, true, false, false, false, false, DET_MODE>(selection, s, ties, nullptr, row);
         if (det) sort_selected_output_indices<THREADS, Index>(out, a.topk, offset, s);
         return;
     }
@@ -1909,9 +1909,12 @@ template <uint32_t THREADS, typename Index, bool ALLOW_ORDER = true, bool DECODE
 __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Shared<THREADS>& state,
                                         unsigned* histogram, unsigned row = blockIdx.x) {
     constexpr unsigned WARPS = THREADS / 32, VEC_SAMPLES = 512u, CAPACITY = 4096u - BINS;
-    constexpr unsigned SMALLK_MAX = (CAPACITY / 7u + 7u) & ~3u;
+    constexpr unsigned SMALLK_MAX = ALLOW_ORDER ? 512u : ((CAPACITY / 7u + 7u) & ~3u);
     constexpr unsigned COLLECT_CAP = ALLOW_ORDER ? (CAPACITY - SMALLK_MAX) : CAPACITY;
-    if (a.topk * 7u > CAPACITY || length <= 16384u || a.return_value || a.sorted_value || a.sorted_index) return false;
+    static_assert(!ALLOW_ORDER ||
+                  (BINS + COLLECT_CAP + SMALLK_MAX <= 4096u && SMALLK_MAX <= 512u && (COLLECT_CAP % 4u) == 0u));
+    if (a.topk * 7u > CAPACITY || (ALLOW_ORDER && a.topk > SMALLK_MAX) || length <= 16384u ||
+        a.return_value || a.sorted_value || a.sorted_index) return false;
     const auto* scores = static_cast<const unsigned*>(a.input) + uint64_t(row) * a.stride_input_batch;
     if ((reinterpret_cast<uintptr_t>(scores) & 15u) != 0u) return false;
     constexpr unsigned VEC_ITERS = (VEC_SAMPLES + THREADS - 1u) / THREADS;
@@ -2094,7 +2097,7 @@ __device__ bool try_stream_smallk_1pass(TopkSelectArgs a, unsigned length, Share
     }
     if constexpr (ALLOW_ORDER) {
         // Reuse the disjoint tail of `histogram[BINS..4095]` (`columns + COLLECT_CAP`, 16-byte aligned,
-        // 552 words) as `sel_smallk`, adding 0 bytes of static SMEM to `stream_exact_*_increase`!
+        // 512 words) as `sel_smallk`, adding 0 bytes of static SMEM to `stream_exact_*_increase`!
         unsigned* sel_smallk = columns + COLLECT_CAP;
         if (a.topk <= SMALLK_MAX) {
             for (unsigned base_i = 0; base_i < total; base_i += THREADS) {

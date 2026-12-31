@@ -479,6 +479,95 @@ def check_fp32_mode_contracts(mode):
         rgraph.replay()
     rstream.synchronize()
     check_result(rp, rdata, (None, rout))
+
+    # batch_size == 1 with stride(0) == 0 on output_idx must still honor mode="increase" ordering.
+    for n, k, use_end, idx_dtype in (
+        (32768, 512, False, torch.int32),
+        (65536, 512, True, torch.int32),
+        (131072, 2048, False, torch.int32),
+        (262144, 2048, True, torch.int32),
+        (32768, 512, False, torch.int64),
+    ):
+        sx = torch.linspace(-1.0, 1.0, n, dtype=torch.float32).flip(0).view(1, n).contiguous()
+        sx[0, 100:100 + k // 2] = 5.0
+        sx[0, n - k:n - k // 4] = 5.0
+        sx[0, n - 32:] = 10.0
+        send = torch.tensor([n - 7], dtype=torch.int32) if use_end else None
+        sp = TestParam(1, n, k, 0, return_value=False, dtype=torch.float32,
+                       out_idx_dtype=idx_dtype, enable_end_position=use_end, mode=mode)
+        sout_buf = torch.full((k,), -999, dtype=idx_dtype)
+        sout = sout_buf.as_strided((1, k), (0, 1))
+        assert sout.stride(0) == 0
+        sres = call_topk(sp, Testcase(sx, send, None), output_idx=sout)
+        assert sres[1].data_ptr() == sout.data_ptr()
+        check_result(sp, Testcase(sx, send, None), sres)
+
+    for n, k in ((32768, 512), (131072, 2048)):
+        dx0 = torch.linspace(-1.0, 1.0, n, dtype=torch.float32).flip(0).view(1, n).contiguous()
+        dx0[0, 50:50 + k] = 4.0
+        dx0[0, n - 64:] = 9.0
+        dseq0 = torch.tensor([n - 3], dtype=torch.int32)
+        dout_buf = torch.full((k,), -999, dtype=torch.int32)
+        dout0 = dout_buf.as_strided((1, k), (0, 1))
+        assert dout0.stride(0) == 0
+        deep_select.topk_decode(dx0, dseq0, k, 1, mode=mode, output_idx=dout0)
+        check_decode_result(dx0, dseq0, k, 1, dout0, idx_oob_fill_value=-1, mode=mode)
+
+    # Sampler bucket path (!sorted_value && mode="increase"): ties, uniform bin bm_sort_dynamic_emit,
+    # and bucket overflow retry -> retry_rows_and_sort_bm8k.
+    for n, k, idx_dtype in (
+        (65536, 2048, torch.int32),
+        (131072, 2048, torch.int32),
+        (131072, 2048, torch.int64),
+        (131072, 4096, torch.int32),
+        (262144, 2048, torch.int32),
+        (262144, 4096, torch.int64),
+    ):
+        sb = 4
+        bx = torch.empty((sb, n), dtype=torch.float32)
+        bgen = torch.Generator(device="cpu").manual_seed(91000 + n + k)
+        # Row 0: normal + signed zeros.
+        bx[0] = torch.randn(n, generator=bgen, device="cpu").to(bx.device)
+        bx[0, 0::1024] = -0.0
+        bx[0, 512::1024] = 0.0
+        # Row 1: quantized ties across cutoff.
+        bx[1] = torch.randint(-8, 9, (n,), generator=bgen, device="cpu").float().to(bx.device)
+        # Row 2: uniform bin with count in (FINISH_SORT_CAPACITY=2048, capacity=4*K] and emit < count,
+        # triggering finish_buckets' bm_sort_dynamic_emit when N <= 131072.
+        bx[2].fill_(-1.0)
+        bx[2, 17:17 + k // 2] = 10.0
+        bx[2, n - 3500:n] = 1.0
+        # Row 3: dense clustered high values overflowing bin capacity to force retry_rows_and_sort_bm8k retry path.
+        bx[3].fill_(-10.0)
+        cluster = min(n - 1024, max(20000, 5 * k))
+        bx[3, n - cluster:] = torch.linspace(5.0, 15.0, cluster, dtype=torch.float32, device=bx.device)
+        boff = torch.tensor([0, 31, -19, 1024], dtype=torch.int32)
+        bp = TestParam(sb, n, k, 0, return_value=True, sorted_value=False, sorted_index=False,
+                       dtype=torch.float32, out_idx_dtype=idx_dtype, enable_output_idx_offset=True, mode=mode)
+        bdata = Testcase(bx, None, boff)
+        check_result(bp, bdata, call_topk(bp, bdata))
+
+    # K in [513, 548] with N > 16384 (try_stream_smallk_1pass bitonic fallback boundary).
+    for k in (513, 528, 548):
+        for n in (32768, 163840):
+            for b, use_end in ((1, False), (4, True)):
+                kx = torch.randn((b, n), dtype=torch.float32)
+                kx[:, ::97] = 3.5
+                kend = torch.full((b,), n - 5, dtype=torch.int32) if use_end else None
+                kp = TestParam(b, n, k, 0, return_value=False, dtype=torch.float32,
+                               out_idx_dtype=torch.int32, enable_end_position=use_end, mode=mode)
+                check_result(kp, Testcase(kx, kend, None), call_topk(kp, Testcase(kx, kend, None)))
+
+    # SINGLE_TAIL geometry N in (8192, 8448], K = 512 with tail columns [8192, N) highest.
+    for n in (8193, 8320, 8448):
+        tx = torch.full((4, n), -1.0, dtype=torch.float32)
+        tx[:, 8192:n] = 10.0
+        tx[:, :600] = 2.0
+        tend = torch.tensor([8192, n, n, min(n, 8257)], dtype=torch.int32)
+        tp = TestParam(4, n, 512, 0, return_value=False, dtype=torch.float32,
+                       out_idx_dtype=torch.int32, enable_end_position=True, mode=mode)
+        check_result(tp, Testcase(tx, tend, None), call_topk(tp, Testcase(tx, tend, None)))
+
     print(f"PASS: fp32 mode={mode} contract and topk_decode checks", flush=True)
 
 

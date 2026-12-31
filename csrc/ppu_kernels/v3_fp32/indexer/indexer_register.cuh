@@ -194,6 +194,12 @@ struct BoundedEmitStage {
                 emit_item(pos++, column(stripe * GROUP_WIDTH + e));
             }
         } else {
+            if constexpr (SINGLE_TAIL) {
+                if (stripe == ITEMS / GROUP_WIDTH) {
+                    if (cur & 1u) emit_item(pos, CAPACITY + tid);
+                    return;
+                }
+            }
             const uint32_t col_base = (stripe * THREADS + tid) * GROUP_WIDTH;
             while (cur) {
                 const uint32_t e = __ffs(cur) - 1u;

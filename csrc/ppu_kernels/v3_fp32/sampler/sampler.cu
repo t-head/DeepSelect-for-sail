@@ -30,11 +30,20 @@ SamplerPlan plan_sampler(const TopkSelectArgs& args, const ArchPolicy& policy) {
     const bool small_bucket = args.sorted_value && k == 1024 && (tuned ? batch < 32 : bucket_waves);
     const bool large_bucket = k >= 2048 && k <= 4096 && (tuned ? batch <= 32 : bucket_waves);
     // Budget the largest step of each sequence independently of its OOM fallback.
-    constexpr size_t bucket_smem = std::max({
+    constexpr size_t bucket_base_smem = std::max({
         sizeof(bucket::SampleStorage),
         sizeof(bucket::BucketSort<bucket::FINISH_SORT_CAPACITY>::TempStorage),
         sizeof(bucket::BucketTieScratch<bucket::FINISH_SORT_CAPACITY>),
         sizeof(sampler::LowVgprRecovery::Shared)}) + sizeof(uint32_t) * (bucket::THREADS / 32u * 2u + bucket::FINISH_SORT_CAPACITY / 32u);
+    size_t bucket_smem = bucket_base_smem;
+    if (!args.sorted_value && topk_increase(args)) {
+        const size_t sort_smem = (k <= 4096u && width <= 262144u)
+            ? std::max(sizeof(sampler::LowVgprRecovery::Shared), sizeof(bucket::Bm8kCoalescedScratch))
+            : std::max({sizeof(bucket::Bm8kCoalescedScratch),
+                        sizeof(bucket::R10_8_6_4K_Scratch),
+                        sizeof(sampler::LowVgprRecovery::Shared)});
+        bucket_smem = std::max(bucket_smem, sort_smem);
+    }
     if (batch && width <= 262144 && (small_bucket || large_bucket) && policy.can_fit_static_smem(bucket_smem)) {
         const auto capacity = bucket::RETAINED_MULTIPLIER * std::max(k, bucket::MIN_CAPACITY);
         int64_t words = sizeof(bucket::Header) / sizeof(uint32_t) + (bucket::BINS + 1) * capacity;

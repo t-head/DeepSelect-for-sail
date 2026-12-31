@@ -1379,7 +1379,7 @@ __global__ __launch_bounds__(THREADS) void finish_buckets(TopkSelectArgs args, u
     void* indices = static_cast<uint8_t*>(args.output_index) +
         (uint64_t(row) * args.stride_output_index_batch + start) * out_index_bytes;
     int64_t offset = args.output_idx_offset ? int64_t(args.output_idx_offset[row]) : 0;
-    __shared__ union {
+    __shared__ alignas(16) union {
         BucketSort<256>::TempStorage tiny;
         BucketSort<1024>::TempStorage small;
         BucketSort<2048>::TempStorage large;
@@ -1387,6 +1387,7 @@ __global__ __launch_bounds__(THREADS) void finish_buckets(TopkSelectArgs args, u
         BucketTieScratch<1024> tie_small;
         BucketTieScratch<2048> tie_large;
     } temp;
+    static_assert(alignof(decltype(temp)) >= 16);
     __shared__ uint32_t sm_mm[THREADS / 32u * 2u + (DET ? (FINISH_SORT_CAPACITY / 32u) : 0u)];
     unsigned emit = min(count, args.topk - start);
     bool uniform = bin == BINS || (bin == 0 && !state->above_top);
@@ -1742,10 +1743,18 @@ __device__ __forceinline__ void sort_outputs_by_index_r10_8(
 }
 
 struct alignas(16) Bm8kCoalescedScratch {
-    alignas(16) uint32_t bm[8192u];
-    alignas(16) uint32_t out_s[4096u];
+    // `bm` and `out_s` are strictly separated by the `__syncthreads()` inside `bm_sort_dynamic_emit`:
+    // for vocab_size <= 262144, THREADS == 512, MAX_U4PT == 4, every thread finishes loading `bm` into
+    // `bm_reg[4]` before the `wsum` barrier and never reads `bm` again, while `emit()` writes `out_s`
+    // only after that barrier. Keep `wsum` disjoint from `out_s` so warps reading `wsum[lane]` after
+    // the barrier cannot race with warps writing `out_s`.
+    union {
+        alignas(16) uint32_t bm[8192u];
+        alignas(16) uint32_t out_s[4096u];
+    };
     alignas(16) uint32_t wsum[16u];
 };
+static_assert(sizeof(Bm8kCoalescedScratch) <= 49152u);
 
 __device__ __forceinline__ void sort_outputs_by_index_bm8k_coalesced(
     const TopkSelectArgs& args, uint32_t row, uint32_t out_index_bytes, Bm8kCoalescedScratch& sc) {
