@@ -44,6 +44,13 @@ struct TopkSelectArgs {
     int idx_oob_fill_value;
     float value_oob_fill_value;
     bool abort_when_nan_found;
+    // Bit 0: FP32 increase (smallest indices at the cutoff, index order unless sorted by score).
+    // Bits 1 and 2 are reserved. Decode flags are independent of the ordering mode.
+    // Bit 3 (0x8): decode contract - skip NaN check on short rows (0 < len <= topk)
+    // Bit 4 (0x10): decode contract - on NaN write 0x3F3F3F3F at slot 0 and idx_oob_fill_value at 1..topk-1
+    uint8_t deterministic_mode = 0;
+    // 0: regular end_ptr[row]; >= 1: MTP decode seq_lens[row / next_n] - next_n + (row % next_n) + 1
+    uint16_t decode_next_n = 0;
 
     uint64_t shared_memory_size_per_sm;
     hggcStream_t stream;
@@ -52,6 +59,25 @@ struct TopkSelectArgs {
     topk_arch::Bf16LaunchPolicy bf16{};
 };
 static_assert(sizeof(TopkSelectArgs) == 128 && offsetof(TopkSelectArgs, ppu_split_count) == 120);
+
+static constexpr uint8_t DET_INCREASE_FLAG = 0x1u;
+static constexpr uint8_t DET_DECODE_SKIP_SHORT_NAN_FLAG = 0x8u;
+static constexpr uint8_t DET_DECODE_NAN_FILL_TAIL_FLAG = 0x10u;
+static constexpr uint8_t DET_DECODE_FLAGS =
+    DET_DECODE_SKIP_SHORT_NAN_FLAG | DET_DECODE_NAN_FILL_TAIL_FLAG;
+
+__host__ __device__ __forceinline__ constexpr bool topk_increase(const TopkSelectArgs& args) {
+    return (args.deterministic_mode & DET_INCREASE_FLAG) != 0u;
+}
+__host__ __device__ __forceinline__ constexpr bool topk_decode_skip_short_nan(const TopkSelectArgs& args) {
+    return (args.deterministic_mode & DET_DECODE_SKIP_SHORT_NAN_FLAG) != 0u;
+}
+__host__ __device__ __forceinline__ constexpr bool topk_decode_nan_fill_tail(const TopkSelectArgs& args) {
+    return (args.deterministic_mode & DET_DECODE_NAN_FILL_TAIL_FLAG) != 0u;
+}
+__host__ __device__ __forceinline__ constexpr bool topk_is_decode_mode(const TopkSelectArgs& args) {
+    return (args.deterministic_mode & DET_DECODE_FLAGS) != 0u || args.decode_next_n != 0u;
+}
 
 namespace topk_select_fp32 {
 

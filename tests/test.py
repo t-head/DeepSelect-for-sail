@@ -55,6 +55,7 @@ def main():
     parser = argparse.ArgumentParser(description="Zhenwu PPU's BF16 and FP32 TopK benchmark")
     parser.add_argument("--perf-only", action="store_true", help="Skip the correctness suite before timing")
     parser.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16")
+    parser.add_argument("--mode", choices=["fast", "increase"], default="fast")
     parser.add_argument("--shape", nargs=3, type=int, metavar=("B", "N", "K"))
     parser.add_argument("--repeat", type=int, default=10)
     parser.add_argument("--steady", action="store_true", help="Reuse the input without flushing L2")
@@ -65,12 +66,14 @@ def main():
         parser.error("--repeat must be positive")
     if args.shape and (min(args.shape) < 1 or args.shape[2] > 4096):
         parser.error("--shape requires positive B and N, and K between 1 and 4096")
+    if args.mode == "increase" and args.dtype != "fp32":
+        parser.error("--mode increase requires --dtype fp32")
 
     torch.set_default_device(torch.accelerator.current_accelerator())
     fp32 = args.dtype == "fp32"
     failed = False
     if not args.perf_only:
-        failed = bool(run_cases(build_cases(dtype=torch.float32 if fp32 else torch.bfloat16), args.run_to_finish))
+        failed = bool(run_cases(build_cases(dtype=torch.float32 if fp32 else torch.bfloat16, mode=args.mode), args.run_to_finish))
         if failed and not args.run_to_finish:
             return 1
 
@@ -91,8 +94,8 @@ def main():
             time.sleep(0.2)
         try:
             param = (TestParam(batch, width, k, seed, return_value=True, dtype=torch.float32,
-                               out_idx_dtype=torch.int64, sorted_value=True)
-                     if fp32 else TestParam(batch, width, k, seed))
+                               out_idx_dtype=torch.int64, sorted_value=True, mode=args.mode)
+                     if fp32 else TestParam(batch, width, k, seed, mode=args.mode))
             us = benchmark(param, args.repeat, not args.steady)
             print(f"B={batch} N={width} K={k}  {us:.3f} us", flush=True)
         except Exception as exc:

@@ -9,12 +9,6 @@ namespace topk_select_fp32 {
 
 using topk_arch::DeviceArchTraits;
 
-__device__ inline bool valid_row_length(int end, uint32_t width) {
-    if (end >= 0 && uint32_t(end) <= width) return true;
-    if (threadIdx.x == 0) assert(false && "DeepSelect PPU: end must be in [0, vocab_size]");
-    return false;
-}
-
 struct RowLengthWindow {
     uint32_t min_inclusive;
     uint32_t max_inclusive;
@@ -42,10 +36,7 @@ struct BoundedRegisterSpec {
     uint32_t capacity = 8192;
     uint32_t threads = 256;
     bool skip_long = false;
-    bool fixed_steps = false;
     bool pipeline = false;
-    bool merge_partial = false;
-    bool write_partial = false;
     bool single_tail = false;
     bool raw_low_wave = false;
     bool group_short = false;

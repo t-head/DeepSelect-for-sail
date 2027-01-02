@@ -76,7 +76,8 @@ __device__ __forceinline__ Prefix block_prefix(uint32_t (&warp_cnt)[NUM_WARPS], 
 }
 
 #if defined(__HGGCCC_VER_MAJOR__) && defined(__HGGCCC_VER_MINOR__) && \
-    (__HGGCCC_VER_MAJOR__ > 2 || (__HGGCCC_VER_MAJOR__ == 2 && __HGGCCC_VER_MINOR__ >= 3))
+    (__HGGCCC_VER_MAJOR__ > 2 || (__HGGCCC_VER_MAJOR__ == 2 && __HGGCCC_VER_MINOR__ >= 3)) && \
+    defined(__has_include) && __has_include(<sail/cooperative_groups.h>)
 #define DEEPSELECT_USE_HGGC_PIPELINE_API 1
 #else
 #define DEEPSELECT_USE_HGGC_PIPELINE_API 0
