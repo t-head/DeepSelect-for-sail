@@ -69,7 +69,7 @@ jobs:
             source /usr/local/PPU_SDK/envsetup.sh || true
             which hgcc || true
             echo $PPU_SDK
-            pip install setuptools==69.5.1 wheel==0.45.1 junit-xml
+            pip install setuptools==69.5.1 wheel==0.45.1 junit-xml pytest
             export MAX_JOBS=20
             export PYTORCH_SAIL_ARCH="ppu_10;ppu_15"
             LOG_FILE="build.log"

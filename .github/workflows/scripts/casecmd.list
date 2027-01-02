@@ -5,6 +5,7 @@
 # package in the source tree.
 
 python ./ds_tests/test_paged.py
+python ./ds_tests/test_contracts.py
 python ./ds_tests/test_ppu.py --quick
 python ./ds_tests/test_ppu.py --quick --dtype fp32
 python ./ds_tests/test_ppu.py --quick --dtype fp32 --mode increase
